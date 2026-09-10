@@ -10,6 +10,8 @@
  *   (no args)               Smart sync — only fetch what changed
  *   --update "Name"         Refresh only the named playlist
  *   --force                 Full re-fetch of all playlists and tracks
+ *   --progress              Also emit machine-readable progress lines on stdout
+ *                           (used by the web UI to show live status)
  */
 
 const fs = require('fs');
@@ -18,6 +20,29 @@ const { authenticate, PROFILE } = require('./auth');
 
 const CACHE_FILE = path.resolve(__dirname, '..', 'data', `spotify-cache-${PROFILE}.json`);
 const GENRE_CACHE_FILE = path.resolve(__dirname, '..', 'cli', 'data', 'artist-genres-cache.json');
+
+/**
+ * Progress protocol
+ *
+ * With --progress, each step also prints a single line:
+ *   ##PROGRESS##{"phase":"playlist","name":"2025",...}
+ *
+ * The web UI (scripts/server.js) spawns this script, parses these lines, and
+ * streams them to the browser so the user can see which playlist is being
+ * pulled live instead of staring at a spinner. Human-readable console.log
+ * output is unchanged, so running from the CLI looks exactly the same.
+ */
+const PROGRESS_SENTINEL = '##PROGRESS##';
+const PROGRESS_ENABLED = process.argv.includes('--progress');
+
+// Liked Songs is stored as a playlist in the cache but has no Spotify playlist
+// id, so it gets a synthetic one.
+const LIKED_SONGS_ID = '__liked_songs__';
+
+function progress(event) {
+  if (!PROGRESS_ENABLED) return;
+  process.stdout.write(`${PROGRESS_SENTINEL}${JSON.stringify(event)}\n`);
+}
 
 // --- Rate-limit-friendly fetch with retry ---
 async function spotifyFetch(url, accessToken, retries = 3) {
@@ -150,6 +175,7 @@ async function fetchArtistGenres(artistIds, accessToken, genreCache) {
 
   if (uncached.length === 0) {
     console.log(`  All ${artistIds.length} artists already in genre cache.`);
+    progress({ phase: 'genres-skipped', cached: artistIds.length });
     return;
   }
 
@@ -161,9 +187,17 @@ async function fetchArtistGenres(artistIds, accessToken, genreCache) {
     batches.push(uncached.slice(i, i + 50));
   }
 
+  progress({
+    phase: 'genres',
+    newArtists: uncached.length,
+    cached: artistIds.length - uncached.length,
+    batches: batches.length,
+  });
+
   for (let i = 0; i < batches.length; i++) {
     const batch = batches[i];
     const url = `https://api.spotify.com/v1/artists?ids=${batch.join(',')}`;
+    progress({ phase: 'genres-batch', current: i + 1, total: batches.length });
 
     try {
       const data = await spotifyFetch(url, accessToken);
@@ -213,8 +247,10 @@ function parseArgs() {
 
 async function runFull(accessToken) {
   console.log('\nFetching all playlists...');
+  progress({ phase: 'listing', mode: 'full' });
   const playlists = await getAllPlaylists(accessToken);
   console.log(`Found ${playlists.length} playlists.\n`);
+  progress({ phase: 'listed', total: playlists.length });
 
   const cache = {
     cached_at: new Date().toISOString(),
@@ -225,8 +261,24 @@ async function runFull(accessToken) {
     const pl = playlists[i];
     const trackCount = pl.tracks?.total || 0;
     console.log(`[${i + 1}/${playlists.length}] "${pl.name}" (${trackCount} tracks)...`);
+    progress({
+      phase: 'playlist',
+      kind: 'full',
+      name: pl.name,
+      current: i + 1,
+      total: playlists.length,
+      tracks: trackCount,
+    });
 
     const tracks = await getPlaylistTracks(pl.id, accessToken);
+    progress({
+      phase: 'playlist-done',
+      kind: 'full',
+      name: pl.name,
+      current: i + 1,
+      total: playlists.length,
+      tracks: tracks.length,
+    });
 
     cache.user_playlists.push({
       id: pl.id,
@@ -246,10 +298,12 @@ async function runFull(accessToken) {
 
   // Fetch Liked Songs
   console.log(`[+] "Liked Songs"...`);
+  progress({ phase: 'liked' });
   const likedTracks = await getLikedSongs(accessToken);
   console.log(`    ${likedTracks.length} tracks`);
+  progress({ phase: 'liked-done', tracks: likedTracks.length });
   cache.user_playlists.push({
-    id: '__liked_songs__',
+    id: LIKED_SONGS_ID,
     name: 'Liked Songs',
     description: 'Your saved/liked tracks',
     owner: 'You',
@@ -288,8 +342,24 @@ async function runUpdate(name, accessToken) {
 
   const cached = existingCache.user_playlists[idx];
   console.log(`\nRefreshing "${cached.name}" (${cached.total_tracks} cached tracks)...`);
+  progress({
+    phase: 'playlist',
+    kind: 'update',
+    name: cached.name,
+    current: 1,
+    total: 1,
+    tracks: cached.total_tracks,
+  });
 
   const tracks = await getPlaylistTracks(cached.id, accessToken);
+  progress({
+    phase: 'playlist-done',
+    kind: 'update',
+    name: cached.name,
+    current: 1,
+    total: 1,
+    tracks: tracks.length,
+  });
 
   existingCache.user_playlists[idx] = {
     ...cached,
@@ -310,15 +380,20 @@ async function runSmart(accessToken) {
   }
 
   console.log('\nFetching playlist list from Spotify...');
+  progress({ phase: 'listing', mode: 'smart' });
   const spotifyPlaylists = await getAllPlaylists(accessToken);
   console.log(`Found ${spotifyPlaylists.length} playlists on Spotify.`);
+  progress({ phase: 'listed', total: spotifyPlaylists.length });
 
   const cachedById = new Map(existingCache.user_playlists.map(p => [p.id, p]));
   const spotifyIds = new Set(spotifyPlaylists.map(p => p.id));
 
   // Categorize playlists
   const newPlaylists = spotifyPlaylists.filter(p => !cachedById.has(p.id));
-  const deletedIds = [...cachedById.keys()].filter(id => !spotifyIds.has(id));
+  // Liked Songs is a synthetic entry — it's never in /me/playlists, so it must
+  // be excluded here or every sync would report it as deleted and re-add it.
+  const deletedIds = [...cachedById.keys()]
+    .filter(id => id !== LIKED_SONGS_ID && !spotifyIds.has(id));
   const changed = spotifyPlaylists.filter(p => {
     const cached = cachedById.get(p.id);
     return cached && cached.snapshot_id !== p.snapshot_id;
@@ -330,6 +405,20 @@ async function runSmart(accessToken) {
 
   console.log(`  New: ${newPlaylists.length} | Changed: ${changed.length} | Unchanged: ${unchanged.length} | Deleted: ${deletedIds.length}`);
 
+  // The UI shows a single progress bar across everything that needs a live
+  // pull, so the counter below spans both the changed and new loops.
+  const fetchTotal = changed.length + newPlaylists.length;
+  let fetchIndex = 0;
+
+  progress({
+    phase: 'plan',
+    new: newPlaylists.length,
+    changed: changed.length,
+    unchanged: unchanged.length,
+    deleted: deletedIds.length,
+    toFetch: fetchTotal,
+  });
+
   // Update metadata for unchanged playlists (name, description changes don't affect snapshot_id... actually they do)
   // But let's update metadata for all existing playlists from the API response just in case
   for (const sp of spotifyPlaylists) {
@@ -337,6 +426,7 @@ async function runSmart(accessToken) {
     if (!cached) continue;
     if (cached.name !== sp.name) {
       console.log(`  Renamed: "${cached.name}" → "${sp.name}"`);
+      progress({ phase: 'renamed', from: cached.name, to: sp.name });
     }
     cached.name = sp.name;
     cached.description = sp.description || '';
@@ -350,6 +440,7 @@ async function runSmart(accessToken) {
     const deletedNames = deletedIds.map(id => cachedById.get(id).name);
     console.log('\n  Removing from cache:');
     deletedNames.forEach(n => console.log(`    - ${n}`));
+    progress({ phase: 'removed', names: deletedNames });
     existingCache.user_playlists = existingCache.user_playlists.filter(p => !deletedIds.includes(p.id));
   }
 
@@ -360,8 +451,25 @@ async function runSmart(accessToken) {
       const pl = changed[i];
       const trackCount = pl.tracks?.total || 0;
       console.log(`    [${i + 1}/${changed.length}] "${pl.name}" (${trackCount} tracks)...`);
+      fetchIndex++;
+      progress({
+        phase: 'playlist',
+        kind: 'changed',
+        name: pl.name,
+        current: fetchIndex,
+        total: fetchTotal,
+        tracks: trackCount,
+      });
 
       const tracks = await getPlaylistTracks(pl.id, accessToken);
+      progress({
+        phase: 'playlist-done',
+        kind: 'changed',
+        name: pl.name,
+        current: fetchIndex,
+        total: fetchTotal,
+        tracks: tracks.length,
+      });
       const cached = cachedById.get(pl.id);
       cached.total_tracks = trackCount;
       cached.snapshot_id = pl.snapshot_id;
@@ -378,8 +486,25 @@ async function runSmart(accessToken) {
       const pl = newPlaylists[i];
       const trackCount = pl.tracks?.total || 0;
       console.log(`    [${i + 1}/${newPlaylists.length}] "${pl.name}" (${trackCount} tracks)...`);
+      fetchIndex++;
+      progress({
+        phase: 'playlist',
+        kind: 'new',
+        name: pl.name,
+        current: fetchIndex,
+        total: fetchTotal,
+        tracks: trackCount,
+      });
 
       const tracks = await getPlaylistTracks(pl.id, accessToken);
+      progress({
+        phase: 'playlist-done',
+        kind: 'new',
+        name: pl.name,
+        current: fetchIndex,
+        total: fetchTotal,
+        tracks: tracks.length,
+      });
 
       existingCache.user_playlists.push({
         id: pl.id,
@@ -400,14 +525,16 @@ async function runSmart(accessToken) {
 
   if (newPlaylists.length === 0 && changed.length === 0 && deletedIds.length === 0) {
     console.log('\n  Everything up to date — no changes detected.');
+    progress({ phase: 'up-to-date' });
   }
 
   // Always refresh Liked Songs
   console.log('\n  Refreshing Liked Songs...');
+  progress({ phase: 'liked' });
   const likedTracks = await getLikedSongs(accessToken);
-  const likedIdx = existingCache.user_playlists.findIndex(p => p.id === '__liked_songs__');
+  const likedIdx = existingCache.user_playlists.findIndex(p => p.id === LIKED_SONGS_ID);
   const likedEntry = {
-    id: '__liked_songs__',
+    id: LIKED_SONGS_ID,
     name: 'Liked Songs',
     description: 'Your saved/liked tracks',
     owner: 'You',
@@ -424,6 +551,7 @@ async function runSmart(accessToken) {
     existingCache.user_playlists.push(likedEntry);
   }
   console.log(`    ${likedTracks.length} tracks`);
+  progress({ phase: 'liked-done', tracks: likedTracks.length });
 
   existingCache.cached_at = new Date().toISOString();
   return existingCache;
@@ -443,6 +571,7 @@ async function main() {
   }
 
   // Write cache
+  progress({ phase: 'saving' });
   fs.writeFileSync(CACHE_FILE, JSON.stringify(cache, null, 2));
 
   const sizeMB = (Buffer.byteLength(JSON.stringify(cache)) / 1024 / 1024).toFixed(2);
@@ -470,9 +599,18 @@ async function main() {
   }
   await fetchArtistGenres([...allArtistIds], accessToken, genreCache);
   console.log(`  Artist genre cache: ${Object.keys(genreCache).length} artists`);
+
+  progress({
+    phase: 'complete',
+    playlists: cache.user_playlists.length,
+    tracks: totalTracks,
+    sizeMB,
+    artists: Object.keys(genreCache).length,
+  });
 }
 
 main().catch(err => {
   console.error('Fatal error:', err.message);
+  progress({ phase: 'error', message: err.message });
   process.exit(1);
 });

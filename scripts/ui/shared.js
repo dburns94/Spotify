@@ -326,16 +326,299 @@ function getHeaderHtml(activePage) {
   </div>`;
 }
 
+// --- Cache update progress panel ---
+// A cache refresh can take minutes when many playlists changed, so the panel
+// names each playlist as it's pulled from Spotify rather than leaving the user
+// with an opaque spinner. Built lazily and appended to <body>, so every page
+// gets it just by loading shared.js.
+let _cacheUi = null;         // element refs for the panel, built once
+let _cacheActiveLine = null; // the "in flight" log line, rewritten when it lands
+
+function cacheProgressPanel() {
+  if (_cacheUi) return _cacheUi;
+
+  const el = (tag, className, text) => {
+    const node = document.createElement(tag);
+    if (className) node.className = className;
+    if (text) node.textContent = text;
+    return node;
+  };
+
+  const panel = el('div', 'cache-progress');
+  const head = el('div', 'cache-progress-head');
+  const spinner = el('span', 'spinner');
+  const title = el('span', 'cache-progress-title', 'Updating cache');
+  const close = el('button', 'cache-progress-close', '\u00d7');
+  close.title = 'Hide (the update keeps running)';
+  close.onclick = cacheProgressHide;
+  head.appendChild(spinner);
+  head.appendChild(title);
+  head.appendChild(close);
+
+  const body = el('div', 'cache-progress-body');
+  const status = el('div', 'cache-progress-status', 'Starting...');
+  const bar = el('div', 'cache-progress-bar indeterminate');
+  const fill = el('div', 'cache-progress-bar-fill');
+  bar.appendChild(fill);
+  const log = el('div', 'cache-progress-log');
+  body.appendChild(status);
+  body.appendChild(bar);
+  body.appendChild(log);
+
+  panel.appendChild(head);
+  panel.appendChild(body);
+  document.body.appendChild(panel);
+
+  _cacheUi = { panel, spinner, title, status, bar, fill, log };
+  return _cacheUi;
+}
+
+function cacheProgressShow() {
+  cacheProgressPanel().panel.classList.add('visible');
+}
+
+function cacheProgressHide() {
+  if (_cacheUi) _cacheUi.panel.classList.remove('visible');
+}
+
+function cacheProgressReset() {
+  const ui = cacheProgressPanel();
+  ui.log.innerHTML = '';
+  _cacheActiveLine = null;
+  ui.title.textContent = 'Updating cache';
+  ui.status.textContent = 'Starting...';
+  ui.spinner.style.display = '';
+  cacheProgressBar(null, null);
+}
+
+function cacheProgressStatus(text) {
+  cacheProgressPanel().status.textContent = text;
+}
+
+// Stop the spinner and retitle the panel once the job reaches a terminal state.
+function cacheProgressFinished(title) {
+  const ui = cacheProgressPanel();
+  ui.spinner.style.display = 'none';
+  ui.title.textContent = title;
+}
+
+// Pass (null, null) for the indeterminate state used before a count is known.
+function cacheProgressBar(current, total) {
+  const ui = cacheProgressPanel();
+  if (!total || total <= 0) {
+    ui.bar.classList.add('indeterminate');
+    ui.fill.style.width = '';
+    return;
+  }
+  ui.bar.classList.remove('indeterminate');
+  ui.fill.style.width = `${Math.min(100, Math.round((current / total) * 100))}%`;
+}
+
+// Appends a log line and returns it, so a later event can rewrite it in place
+// (e.g. turning the in-flight "⟳ Playlist" line into "✓ Playlist").
+function cacheProgressLog(html, cls = '') {
+  const log = cacheProgressPanel().log;
+  const line = document.createElement('div');
+  line.className = 'line' + (cls ? ` ${cls}` : '');
+  line.innerHTML = html;
+  log.appendChild(line);
+  log.scrollTop = log.scrollHeight;
+  return line;
+}
+
+const CACHE_KIND_LABELS = {
+  changed: 'Refreshing changed playlists',
+  new: 'Adding new playlists',
+  full: 'Fetching playlists',
+  update: 'Refreshing playlist',
+};
+
+// Translate one progress event from cache-data.js into panel updates.
+function handleCacheEvent(ev) {
+  switch (ev.phase) {
+    case 'listing':
+      cacheProgressStatus(ev.mode === 'full'
+        ? 'Full re-fetch — reading your playlist list...'
+        : 'Checking Spotify for changes...');
+      cacheProgressBar(null, null);
+      break;
+
+    case 'listed':
+      cacheProgressLog(`Found ${ev.total} playlists on Spotify`);
+      break;
+
+    case 'plan':
+      cacheProgressLog(
+        `${ev.changed} changed, ${ev.new} new, ${ev.unchanged} unchanged` +
+        (ev.deleted ? `, ${ev.deleted} deleted` : '')
+      );
+      if (ev.toFetch > 0) cacheProgressBar(0, ev.toFetch);
+      break;
+
+    case 'up-to-date':
+      cacheProgressLog('Everything already up to date', 'ok');
+      break;
+
+    case 'renamed':
+      cacheProgressLog(`Renamed: ${escHtml(ev.from)} \u2192 ${escHtml(ev.to)}`, 'warn');
+      break;
+
+    case 'removed':
+      (ev.names || []).forEach(n => cacheProgressLog(`Removed ${escHtml(n)}`, 'warn'));
+      break;
+
+    case 'playlist': {
+      const label = CACHE_KIND_LABELS[ev.kind] || 'Fetching playlists';
+      cacheProgressStatus(ev.total > 1
+        ? `${label} \u2014 ${ev.current} of ${ev.total}`
+        : `${label}...`);
+      // Fill reflects completed work, so hold at current-1 until this one lands.
+      cacheProgressBar(ev.current - 1, ev.total);
+      _cacheActiveLine = cacheProgressLog(
+        `\u27f3 ${escHtml(ev.name)} <span class="count">(${ev.tracks} tracks)</span>`,
+        'active'
+      );
+      break;
+    }
+
+    case 'playlist-done':
+      if (_cacheActiveLine) {
+        _cacheActiveLine.className = 'line ok';
+        _cacheActiveLine.innerHTML =
+          `\u2713 ${escHtml(ev.name)} <span class="count">(${ev.tracks} tracks)</span>`;
+        _cacheActiveLine = null;
+      }
+      cacheProgressBar(ev.current, ev.total);
+      break;
+
+    case 'liked':
+      cacheProgressStatus('Refreshing Liked Songs...');
+      _cacheActiveLine = cacheProgressLog('\u27f3 Liked Songs', 'active');
+      break;
+
+    case 'liked-done':
+      if (_cacheActiveLine) {
+        _cacheActiveLine.className = 'line ok';
+        _cacheActiveLine.innerHTML =
+          `\u2713 Liked Songs <span class="count">(${ev.tracks} tracks)</span>`;
+        _cacheActiveLine = null;
+      }
+      break;
+
+    case 'saving':
+      cacheProgressStatus('Writing cache file...');
+      cacheProgressBar(null, null);
+      break;
+
+    case 'genres':
+      cacheProgressStatus(`Fetching genres for ${ev.newArtists} new artists...`);
+      cacheProgressBar(0, ev.batches);
+      break;
+
+    case 'genres-batch':
+      cacheProgressStatus(`Fetching artist genres \u2014 batch ${ev.current} of ${ev.total}`);
+      cacheProgressBar(ev.current, ev.total);
+      break;
+
+    case 'genres-skipped':
+      cacheProgressStatus('Artist genres already up to date');
+      break;
+
+    case 'complete':
+      cacheProgressFinished('Cache updated');
+      cacheProgressStatus(ev.playlists
+        ? `${ev.playlists} playlists, ${ev.tracks} tracks (${ev.sizeMB} MB)`
+        : 'Done.');
+      cacheProgressBar(1, 1);
+      break;
+
+    case 'error':
+      cacheProgressFinished('Cache update failed');
+      cacheProgressStatus(ev.message || 'Unknown error');
+      cacheProgressLog(escHtml(ev.message || 'Unknown error'), 'err');
+      cacheProgressBar(null, 1);
+      break;
+  }
+}
+
+// Stream progress for the running job. Resolves with { error } once the job
+// reaches a terminal event. Prefers SSE; falls back to polling if the stream
+// can't be established.
+function streamCacheProgress() {
+  return new Promise((resolve) => {
+    let settled = false;
+    const finish = (result) => {
+      if (settled) return;
+      settled = true;
+      resolve(result);
+    };
+
+    const consume = (ev) => {
+      handleCacheEvent(ev);
+      if (ev.phase === 'complete') finish({ error: null });
+      if (ev.phase === 'error') finish({ error: ev.message || 'Cache update failed' });
+      if (ev.phase === 'idle') finish({ error: 'Cache job not found.' });
+    };
+
+    // Polling fallback — used only if SSE never connects.
+    const poll = async () => {
+      let since = 0;
+      let seenTerminal = false;
+      while (!seenTerminal) {
+        let data;
+        try {
+          data = await api(`/api/cache/status?since=${since}`);
+        } catch (err) {
+          return finish({ error: err.message });
+        }
+        since = data.nextIndex;
+        for (const ev of data.events) {
+          consume(ev);
+          if (ev.phase === 'complete' || ev.phase === 'error' || ev.phase === 'idle') seenTerminal = true;
+        }
+        if (seenTerminal) return;
+        if (!data.running) return finish({ error: data.error || null });
+        await new Promise(r => setTimeout(r, 700));
+      }
+    };
+
+    if (typeof EventSource === 'undefined') { poll(); return; }
+
+    const source = new EventSource('/api/cache/progress');
+
+    source.onmessage = (msg) => {
+      let ev;
+      try { ev = JSON.parse(msg.data); } catch { return; }
+      consume(ev);
+      if (settled) source.close();
+    };
+
+    source.onerror = () => {
+      source.close();
+      // A closed stream after the terminal event is expected. Otherwise the
+      // stream dropped early (or never connected), so pick up via polling.
+      if (!settled) poll();
+    };
+  });
+}
+
 // Update cache (shared across all pages via the header button).
 // Pages may define window.onCacheUpdated() to re-render themselves after a
 // successful update; otherwise the page is reloaded to pick up fresh data.
 async function updateCache() {
   const btn = document.getElementById('cacheBtn');
   if (btn) { btn.disabled = true; btn.textContent = 'Updating...'; }
-  showToast('Updating cache (this may take a moment)...');
+  cacheProgressReset();
+  cacheProgressShow();
   try {
-    await api('/api/cache', { method: 'POST' });
+    const start = await api('/api/cache', { method: 'POST' });
+    if (start.alreadyRunning) cacheProgressLog('Joined an update already in progress', 'warn');
+
+    const result = await streamCacheProgress();
+    if (result.error) throw new Error(result.error);
+
     showToast('Cache updated!');
+    setTimeout(cacheProgressHide, 4000);
     if (typeof window.onCacheUpdated === 'function') {
       await window.onCacheUpdated();
     } else {

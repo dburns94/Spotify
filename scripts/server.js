@@ -12,7 +12,7 @@ const express = require('express');
 const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
-const { execSync } = require('child_process');
+const { execSync, spawn } = require('child_process');
 const { authenticate, PROFILE } = require('./auth');
 
 const app = express();
@@ -420,19 +420,149 @@ app.delete('/api/scan-exclusions/:id', (req, res) => {
   res.json({ success: true, excluded: false });
 });
 
-// Update cache (smart sync)
-app.post('/api/cache', async (req, res) => {
-  try {
-    const scriptPath = path.resolve(__dirname, 'cache-data.js');
-    execSync(`node "${scriptPath}"`, {
-      cwd: path.resolve(__dirname, '..'),
-      stdio: 'pipe',
-      timeout: 300000,
-    });
-    res.json({ success: true, message: 'Cache updated.' });
-  } catch (err) {
-    res.status(500).json({ error: 'Cache update failed', details: err.stderr?.toString() || err.message });
+// --- Cache update job ---
+//
+// cache-data.js is spawned (not execSync'd) so its progress can be streamed to
+// the browser while it runs. The script prints `##PROGRESS##{json}` lines when
+// given --progress; those are parsed here, buffered on the job, and pushed to
+// any connected SSE listeners. Buffering matters: the client POSTs to start the
+// job and only then opens the stream, so early events must be replayed.
+const CACHE_PROGRESS_SENTINEL = '##PROGRESS##';
+const CACHE_JOB_TIMEOUT_MS = 30 * 60 * 1000; // a full pull of a large library is slow
+let cacheJob = null;
+
+function startCacheJob() {
+  if (cacheJob && cacheJob.running) return cacheJob;
+
+  const scriptPath = path.resolve(__dirname, 'cache-data.js');
+  const child = spawn(process.execPath, [scriptPath, '--progress'], {
+    cwd: path.resolve(__dirname, '..'),
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+
+  const job = {
+    child,
+    running: true,
+    startedAt: Date.now(),
+    events: [],
+    error: null,
+    listeners: new Set(),
+  };
+  cacheJob = job;
+
+  const emit = (event) => {
+    job.events.push(event);
+    const payload = `data: ${JSON.stringify(event)}\n\n`;
+    for (const res of job.listeners) {
+      try { res.write(payload); } catch {}
+    }
+  };
+
+  let stdoutBuf = '';
+  child.stdout.on('data', (chunk) => {
+    stdoutBuf += chunk.toString();
+    const lines = stdoutBuf.split('\n');
+    stdoutBuf = lines.pop(); // keep the trailing partial line
+    for (const line of lines) {
+      const trimmed = line.trim();
+      if (trimmed.startsWith(CACHE_PROGRESS_SENTINEL)) {
+        try { emit(JSON.parse(trimmed.slice(CACHE_PROGRESS_SENTINEL.length))); } catch {}
+      } else if (trimmed) {
+        console.log(`  [cache] ${trimmed}`); // mirror human output to the server console
+      }
+    }
+  });
+
+  let stderrBuf = '';
+  child.stderr.on('data', (chunk) => {
+    stderrBuf += chunk.toString();
+    process.stderr.write(chunk);
+  });
+
+  child.on('error', (err) => { job.error = err.message; });
+
+  const timeout = setTimeout(() => {
+    if (!job.running) return;
+    job.error = 'Cache update timed out.';
+    try { child.kill(); } catch {}
+  }, CACHE_JOB_TIMEOUT_MS);
+
+  child.on('close', (code) => {
+    clearTimeout(timeout);
+    job.running = false;
+    job.exitCode = code;
+    if (code !== 0 && !job.error) {
+      const tail = stderrBuf.trim().split('\n').slice(-3).join(' ').trim();
+      job.error = tail || `cache-data.js exited with code ${code}`;
+    }
+    // Guarantee a terminal event so clients always know the job ended.
+    const last = job.events[job.events.length - 1];
+    if (!last || (last.phase !== 'complete' && last.phase !== 'error')) {
+      emit(job.error ? { phase: 'error', message: job.error } : { phase: 'complete' });
+    }
+    for (const res of job.listeners) {
+      try { res.end(); } catch {}
+    }
+    job.listeners.clear();
+  });
+
+  return job;
+}
+
+// Start a cache update (smart sync). Returns immediately — progress is streamed
+// from /api/cache/progress so the UI can show which playlist is being pulled.
+app.post('/api/cache', (req, res) => {
+  const alreadyRunning = !!(cacheJob && cacheJob.running);
+  startCacheJob();
+  res.json({ success: true, started: !alreadyRunning, alreadyRunning });
+});
+
+// Live progress stream for the running (or most recent) cache job.
+app.get('/api/cache/progress', (req, res) => {
+  res.writeHead(200, {
+    'Content-Type': 'text/event-stream',
+    'Cache-Control': 'no-cache',
+    Connection: 'keep-alive',
+    'X-Accel-Buffering': 'no',
+  });
+  if (typeof res.flushHeaders === 'function') res.flushHeaders();
+
+  const job = cacheJob;
+  if (!job) {
+    res.write(`data: ${JSON.stringify({ phase: 'idle' })}\n\n`);
+    return res.end();
   }
+
+  // Replay everything so far, then attach for the rest.
+  for (const event of job.events) {
+    res.write(`data: ${JSON.stringify(event)}\n\n`);
+  }
+  if (!job.running) return res.end();
+
+  job.listeners.add(res);
+  const keepAlive = setInterval(() => {
+    try { res.write(': keep-alive\n\n'); } catch {}
+  }, 20000);
+
+  req.on('close', () => {
+    clearInterval(keepAlive);
+    job.listeners.delete(res);
+  });
+});
+
+// Polling fallback for clients that can't hold an SSE connection open.
+// Pass ?since=<nextIndex> to get only events emitted since the last poll.
+app.get('/api/cache/status', (req, res) => {
+  if (!cacheJob) {
+    return res.json({ running: false, error: null, events: [], nextIndex: 0 });
+  }
+  const since = Math.max(0, parseInt(req.query.since, 10) || 0);
+  res.json({
+    running: cacheJob.running,
+    error: cacheJob.error,
+    events: cacheJob.events.slice(since),
+    nextIndex: cacheJob.events.length,
+  });
 });
 
 // Search tracks
