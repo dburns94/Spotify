@@ -491,9 +491,15 @@ function handleCacheEvent(ev) {
       cacheProgressBar(ev.current, ev.total);
       break;
 
+    case 'liked-check':
+      cacheProgressStatus('Checking Liked Songs...');
+      _cacheActiveLine = cacheProgressLog('\u27f3 Liked Songs', 'active');
+      break;
+
     case 'liked':
       cacheProgressStatus('Refreshing Liked Songs...');
-      _cacheActiveLine = cacheProgressLog('\u27f3 Liked Songs', 'active');
+      // A full pull emits this without a preceding check, so make the line then.
+      if (!_cacheActiveLine) _cacheActiveLine = cacheProgressLog('\u27f3 Liked Songs', 'active');
       break;
 
     case 'liked-done':
@@ -501,6 +507,15 @@ function handleCacheEvent(ev) {
         _cacheActiveLine.className = 'line ok';
         _cacheActiveLine.innerHTML =
           `\u2713 Liked Songs <span class="count">(${ev.tracks} tracks)</span>`;
+        _cacheActiveLine = null;
+      }
+      break;
+
+    case 'liked-unchanged':
+      if (_cacheActiveLine) {
+        _cacheActiveLine.className = 'line';
+        _cacheActiveLine.innerHTML =
+          `\u2713 Liked Songs <span class="count">(unchanged, ${ev.tracks} tracks)</span>`;
         _cacheActiveLine = null;
       }
       break;

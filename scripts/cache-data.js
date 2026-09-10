@@ -155,6 +155,39 @@ async function getLikedSongs(accessToken) {
   return tracks;
 }
 
+/**
+ * Cheap change-detection for Liked Songs.
+ *
+ * Saved tracks have no snapshot_id, so there's no version marker to compare
+ * like there is for playlists. Instead, fingerprint the set with (total,
+ * newest added_at) — one request, since /me/tracks returns `total` and sorts
+ * newest-first. A removal moves `total`; an addition becomes the newest entry,
+ * so it moves added_at. That covers an add and a remove between syncs too: the
+ * new track's added_at is set when it's saved, so it's always the newest.
+ */
+async function getLikedSongsSignature(accessToken) {
+  const data = await spotifyFetch('https://api.spotify.com/v1/me/tracks?limit=1', accessToken);
+  return {
+    total: typeof data.total === 'number' ? data.total : 0,
+    newestAddedAt: data.items?.[0]?.added_at || null,
+  };
+}
+
+function likedSignatureFromCache(entry) {
+  if (!entry || !Array.isArray(entry.tracks)) return null;
+  let newestAddedAt = null;
+  for (const track of entry.tracks) {
+    if (track.added_at && (!newestAddedAt || track.added_at > newestAddedAt)) {
+      newestAddedAt = track.added_at;
+    }
+  }
+  return { total: entry.tracks.length, newestAddedAt };
+}
+
+function likedSignaturesMatch(a, b) {
+  return !!a && !!b && a.total === b.total && a.newestAddedAt === b.newestAddedAt;
+}
+
 // --- Artist genre fetching ---
 function loadGenreCache() {
   if (!fs.existsSync(GENRE_CACHE_FILE)) return {};
@@ -523,35 +556,50 @@ async function runSmart(accessToken) {
     }
   }
 
-  if (newPlaylists.length === 0 && changed.length === 0 && deletedIds.length === 0) {
+  // Liked Songs: fingerprint it first and only pull the full list when the
+  // fingerprint moved. Skipping keeps the existing cache entry as-is.
+  console.log('\n  Checking Liked Songs...');
+  progress({ phase: 'liked-check' });
+
+  const likedIdx = existingCache.user_playlists.findIndex(p => p.id === LIKED_SONGS_ID);
+  const cachedLiked = likedIdx !== -1 ? existingCache.user_playlists[likedIdx] : null;
+  const cachedSignature = likedSignatureFromCache(cachedLiked);
+  const liveSignature = await getLikedSongsSignature(accessToken);
+  const likedUnchanged = likedSignaturesMatch(cachedSignature, liveSignature);
+
+  if (likedUnchanged) {
+    console.log(`    Unchanged — ${cachedSignature.total} tracks (skipped full pull).`);
+    progress({ phase: 'liked-unchanged', tracks: cachedSignature.total });
+  } else {
+    console.log('    Changed — refreshing...');
+    progress({ phase: 'liked' });
+    const likedTracks = await getLikedSongs(accessToken);
+    const likedEntry = {
+      id: LIKED_SONGS_ID,
+      name: 'Liked Songs',
+      description: 'Your saved/liked tracks',
+      owner: 'You',
+      public: false,
+      collaborative: false,
+      total_tracks: likedTracks.length,
+      snapshot_id: `liked_${Date.now()}`,
+      uri: null,
+      tracks: likedTracks,
+    };
+    if (likedIdx !== -1) {
+      existingCache.user_playlists[likedIdx] = likedEntry;
+    } else {
+      existingCache.user_playlists.push(likedEntry);
+    }
+    console.log(`    ${likedTracks.length} tracks`);
+    progress({ phase: 'liked-done', tracks: likedTracks.length });
+  }
+
+  // Reported last so it accounts for Liked Songs as well as playlists.
+  if (newPlaylists.length === 0 && changed.length === 0 && deletedIds.length === 0 && likedUnchanged) {
     console.log('\n  Everything up to date — no changes detected.');
     progress({ phase: 'up-to-date' });
   }
-
-  // Always refresh Liked Songs
-  console.log('\n  Refreshing Liked Songs...');
-  progress({ phase: 'liked' });
-  const likedTracks = await getLikedSongs(accessToken);
-  const likedIdx = existingCache.user_playlists.findIndex(p => p.id === LIKED_SONGS_ID);
-  const likedEntry = {
-    id: LIKED_SONGS_ID,
-    name: 'Liked Songs',
-    description: 'Your saved/liked tracks',
-    owner: 'You',
-    public: false,
-    collaborative: false,
-    total_tracks: likedTracks.length,
-    snapshot_id: `liked_${Date.now()}`,
-    uri: null,
-    tracks: likedTracks,
-  };
-  if (likedIdx !== -1) {
-    existingCache.user_playlists[likedIdx] = likedEntry;
-  } else {
-    existingCache.user_playlists.push(likedEntry);
-  }
-  console.log(`    ${likedTracks.length} tracks`);
-  progress({ phase: 'liked-done', tracks: likedTracks.length });
 
   existingCache.cached_at = new Date().toISOString();
   return existingCache;
