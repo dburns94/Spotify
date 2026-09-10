@@ -121,8 +121,10 @@ body { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif; b
 
 /* Cache progress panel — live status while the cache is being refreshed, so a
    50-playlist pull shows which playlist is being fetched instead of a spinner.
-   Bottom-left so it never sits under the toast (bottom-right). */
-.cache-progress { position: fixed; bottom: 24px; left: 24px; width: 380px; max-width: calc(100vw - 48px); background: #1e1e1e; border: 1px solid #333; border-radius: 8px; box-shadow: 0 8px 24px rgba(0,0,0,0.5); z-index: 1100; display: none; overflow: hidden; }
+   Bottom-right, the same corner as the toast: it reports its own success and
+   failure in the header, so updateCache() deliberately skips the toast rather
+   than splitting one message across two corners of a wide screen. */
+.cache-progress { position: fixed; bottom: 24px; right: 24px; width: 380px; max-width: calc(100vw - 48px); background: #1e1e1e; border: 1px solid #333; border-radius: 8px; box-shadow: 0 8px 24px rgba(0,0,0,0.5); z-index: 1100; display: none; overflow: hidden; }
 .cache-progress.visible { display: block; }
 .cache-progress-head { display: flex; align-items: center; gap: 8px; padding: 10px 12px; border-bottom: 1px solid #333; }
 .cache-progress-head .spinner { width: 14px; height: 14px; margin-right: 0; }

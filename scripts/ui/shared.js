@@ -605,30 +605,45 @@ function streamCacheProgress() {
 // Update cache (shared across all pages via the header button).
 // Pages may define window.onCacheUpdated() to re-render themselves after a
 // successful update; otherwise the page is reloaded to pick up fresh data.
+//
+// Success and failure are reported in the progress panel, not via showToast:
+// the panel is already on screen saying the same thing, and a toast would put
+// half the message in the opposite corner on a wide display.
 async function updateCache() {
   const btn = document.getElementById('cacheBtn');
+  const restoreBtn = () => {
+    if (btn) { btn.disabled = false; btn.textContent = 'Update Cache'; }
+  };
+
   if (btn) { btn.disabled = true; btn.textContent = 'Updating...'; }
   cacheProgressReset();
   cacheProgressShow();
+
   try {
     const start = await api('/api/cache', { method: 'POST' });
     if (start.alreadyRunning) cacheProgressLog('Joined an update already in progress', 'warn');
+  } catch (err) {
+    // Couldn't even start the job — the stream never opens, so report it here.
+    handleCacheEvent({ phase: 'error', message: err.message });
+    restoreBtn();
+    return;
+  }
 
-    const result = await streamCacheProgress();
-    if (result.error) throw new Error(result.error);
+  // Any failure from here on is rendered by handleCacheEvent as it streams in.
+  const result = await streamCacheProgress();
+  restoreBtn();
+  if (result.error) return;
 
-    showToast('Cache updated!');
-    setTimeout(cacheProgressHide, 4000);
+  setTimeout(cacheProgressHide, 4000);
+  try {
     if (typeof window.onCacheUpdated === 'function') {
       await window.onCacheUpdated();
     } else {
       window.location.reload();
-      return;
     }
   } catch (err) {
-    showToast('Cache update failed: ' + err.message, true);
-  } finally {
-    if (btn) { btn.disabled = false; btn.textContent = 'Update Cache'; }
+    // The cache itself is fine; only re-rendering this page failed.
+    showToast('Cache updated, but the page could not refresh: ' + err.message, true);
   }
 }
 
