@@ -317,6 +317,7 @@ function getHeaderHtml(activePage) {
           <a class="nav-link ${activePage === 'search' ? 'active' : ''}" href="/search">Search</a>
           <a class="nav-link ${activePage === 'playlists' ? 'active' : ''}" href="/">Playlists</a>
           <a class="nav-link ${activePage === 'artists' ? 'active' : ''}" href="/artists">Artists</a>
+          <a class="nav-link ${activePage === 'users' ? 'active' : ''}" href="/users">Users</a>
           <a class="nav-link ${activePage === 'genres' ? 'active' : ''}" href="/genres">Genres</a>
           <a class="nav-link ${activePage === 'billboard' ? 'active' : ''}" href="/billboard">Billboard</a>
           <a class="nav-link ${activePage === 'duplicates' ? 'active' : ''}" href="/duplicates">Duplicates</a>
@@ -333,6 +334,12 @@ function getHeaderHtml(activePage) {
 // gets it just by loading shared.js.
 let _cacheUi = null;         // element refs for the panel, built once
 let _cacheActiveLine = null; // the "in flight" log line, rewritten when it lands
+let _cacheKind = 'cache';    // which job the panel is showing: 'cache' (own library) or 'users'
+
+const CACHE_TITLES = {
+  cache: { running: 'Updating cache', done: 'Cache updated', failed: 'Cache update failed' },
+  users: { running: 'Updating users', done: 'Users updated', failed: 'User update failed' },
+};
 
 function cacheProgressPanel() {
   if (_cacheUi) return _cacheUi;
@@ -381,11 +388,12 @@ function cacheProgressHide() {
   if (_cacheUi) _cacheUi.panel.classList.remove('visible');
 }
 
-function cacheProgressReset() {
+function cacheProgressReset(kind = 'cache') {
   const ui = cacheProgressPanel();
   ui.log.innerHTML = '';
   _cacheActiveLine = null;
-  ui.title.textContent = 'Updating cache';
+  _cacheKind = kind;
+  ui.title.textContent = CACHE_TITLES[kind].running;
   ui.status.textContent = 'Starting...';
   ui.spinner.style.display = '';
   cacheProgressBar(null, null);
@@ -443,12 +451,34 @@ function handleCacheEvent(ev) {
       cacheProgressBar(null, null);
       break;
 
+    case 'user':
+      cacheProgressStatus(ev.total > 1
+        ? `Checking ${ev.name} \u2014 ${ev.current} of ${ev.total}`
+        : `Checking ${ev.name}...`);
+      cacheProgressBar(ev.total > 1 ? ev.current - 1 : null, ev.total > 1 ? ev.total : null);
+      break;
+
+    case 'user-error':
+      cacheProgressLog(`\u2717 ${escHtml(ev.name)}: ${escHtml(ev.message)}`, 'err');
+      break;
+
+    case 'playlist-error':
+      if (_cacheActiveLine) {
+        _cacheActiveLine.className = 'line err';
+        _cacheActiveLine.innerHTML =
+          `\u2717 ${escHtml(ev.name)} <span class="count">(${escHtml(ev.message)})</span>`;
+        _cacheActiveLine = null;
+      }
+      cacheProgressBar(ev.current, ev.total);
+      break;
+
     case 'listed':
-      cacheProgressLog(`Found ${ev.total} playlists on Spotify`);
+      cacheProgressLog(`Found ${ev.total} playlists on Spotify` + (ev.label ? ` for ${escHtml(ev.label)}` : ''));
       break;
 
     case 'plan':
       cacheProgressLog(
+        (ev.label ? `${escHtml(ev.label)}: ` : '') +
         `${ev.changed} changed, ${ev.new} new, ${ev.unchanged} unchanged` +
         (ev.deleted ? `, ${ev.deleted} deleted` : '')
       );
@@ -456,7 +486,7 @@ function handleCacheEvent(ev) {
       break;
 
     case 'up-to-date':
-      cacheProgressLog('Everything already up to date', 'ok');
+      cacheProgressLog((ev.label ? `${escHtml(ev.label)}: ` : '') + 'Everything already up to date', 'ok');
       break;
 
     case 'renamed':
@@ -540,15 +570,15 @@ function handleCacheEvent(ev) {
       break;
 
     case 'complete':
-      cacheProgressFinished('Cache updated');
+      cacheProgressFinished(CACHE_TITLES[_cacheKind].done);
       cacheProgressStatus(ev.playlists
-        ? `${ev.playlists} playlists, ${ev.tracks} tracks (${ev.sizeMB} MB)`
-        : 'Done.');
+        ? `${ev.playlists} playlists, ${ev.tracks} tracks (${ev.sizeMB} MB)` + (ev.failed ? `, ${ev.failed} user(s) failed` : '')
+        : (ev.failed ? `${ev.failed} user(s) failed` : 'Done.'));
       cacheProgressBar(1, 1);
       break;
 
     case 'error':
-      cacheProgressFinished('Cache update failed');
+      cacheProgressFinished(CACHE_TITLES[_cacheKind].failed);
       cacheProgressStatus(ev.message || 'Unknown error');
       cacheProgressLog(escHtml(ev.message || 'Unknown error'), 'err');
       cacheProgressBar(null, 1);
@@ -559,7 +589,7 @@ function handleCacheEvent(ev) {
 // Stream progress for the running job. Resolves with { error } once the job
 // reaches a terminal event. Prefers SSE; falls back to polling if the stream
 // can't be established.
-function streamCacheProgress() {
+function streamCacheProgress(base = '/api/cache') {
   return new Promise((resolve) => {
     let settled = false;
     const finish = (result) => {
@@ -582,7 +612,7 @@ function streamCacheProgress() {
       while (!seenTerminal) {
         let data;
         try {
-          data = await api(`/api/cache/status?since=${since}`);
+          data = await api(`${base}/status?since=${since}`);
         } catch (err) {
           return finish({ error: err.message });
         }
@@ -599,7 +629,7 @@ function streamCacheProgress() {
 
     if (typeof EventSource === 'undefined') { poll(); return; }
 
-    const source = new EventSource('/api/cache/progress');
+    const source = new EventSource(`${base}/progress`);
 
     source.onmessage = (msg) => {
       let ev;
@@ -659,6 +689,47 @@ async function updateCache() {
   } catch (err) {
     // The cache itself is fine; only re-rendering this page failed.
     showToast('Cache updated, but the page could not refresh: ' + err.message, true);
+  }
+}
+
+// --- Other users' cache ---
+// Cached user data older than this is flagged as outdated.
+const USER_CACHE_STALE_MS = 7 * 24 * 60 * 60 * 1000;
+
+function isUserCacheStale(cachedAt) {
+  return !cachedAt || (Date.now() - new Date(cachedAt).getTime()) > USER_CACHE_STALE_MS;
+}
+
+// Sync other users' playlists into the per-user cache, using the same progress panel as
+// "Update Cache". Pass a list of user IDs, or null/undefined for every user on the Users page.
+// Pages may define window.onUserCacheUpdated() to re-render; otherwise the page reloads.
+async function updateUserCache(ids, btn) {
+  const original = btn ? btn.textContent : '';
+  const restoreBtn = () => { if (btn) { btn.disabled = false; btn.textContent = original; } };
+
+  if (btn) { btn.disabled = true; btn.textContent = 'Updating...'; }
+  cacheProgressReset('users');
+  cacheProgressShow();
+
+  try {
+    const start = await api('/api/users-cache', { method: 'POST', body: JSON.stringify(ids ? { ids } : {}) });
+    if (start.alreadyRunning) cacheProgressLog('Joined an update already in progress', 'warn');
+  } catch (err) {
+    handleCacheEvent({ phase: 'error', message: err.message });
+    restoreBtn();
+    return;
+  }
+
+  const result = await streamCacheProgress('/api/users-cache');
+  restoreBtn();
+  if (result.error) return;
+
+  setTimeout(cacheProgressHide, 4000);
+  try {
+    if (typeof window.onUserCacheUpdated === 'function') await window.onUserCacheUpdated();
+    else window.location.reload();
+  } catch (err) {
+    showToast('Users updated, but the page could not refresh: ' + err.message, true);
   }
 }
 

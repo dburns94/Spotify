@@ -1,0 +1,247 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Playlist — Spotify Playlist Tools</title>
+  <link rel="stylesheet" href="/shared.css">
+</head>
+<body>
+  <div id="headerContainer"></div>
+
+  <div class="main">
+    <div id="content">
+      <div class="loading"><span class="spinner"></span> Loading playlist...</div>
+    </div>
+  </div>
+
+  <!-- Duplicates modal (used by addTracksWithDuplicateCheck) -->
+  <div class="modal-overlay" id="duplicatesModal">
+    <div class="modal">
+      <h3>Duplicates Detected</h3>
+      <p id="duplicatesModalText"></p>
+      <label style="display:inline-flex; align-items:center; gap:6px; margin-bottom:16px; font-size:13px; color:#888; cursor:pointer; line-height:1;">
+        <input type="checkbox" id="duplicatesIncludeCheckbox" style="accent-color:#1DB954; width:14px; height:14px; flex-shrink:0; margin:0;"> Include duplicates anyway
+      </label>
+      <div class="modal-actions">
+        <button class="btn btn-secondary" onclick="closeModal('duplicatesModal')">Cancel</button>
+        <button class="btn btn-primary" id="duplicatesConfirmBtn">Add Tracks</button>
+      </div>
+    </div>
+  </div>
+
+  <div class="toast" id="toast"></div>
+
+  <script src="/shared.js"></script>
+  <script>
+    const playlistId = window.location.pathname.split('/user-playlist/')[1];
+    const _p = getUrlParams();
+    const ownerUserId = _p.user || '';
+    let tracks = [];
+    let playlists = [];
+    let playlistName = '';
+    let ownerLabel = '';
+    let cachedAt = null; // when this playlist's tracks were cached; null if loaded live
+    let sortField = _p.sort || 'index';
+    let sortDir = _p.dir || 'asc';
+    let hideOwned = _p.new === '1';
+    let selected = new Map(); // uri -> { name, artist }
+    const _initialFilter = _p.filter || '';
+
+    function syncUrl(debounce = 0) {
+      persistParams({
+        filter: document.getElementById('filterInput')?.value ?? _initialFilter,
+        sort: sortField !== 'index' ? sortField : '',
+        dir: sortDir !== 'asc' ? sortDir : '',
+        new: hideOwned ? '1' : '',
+      }, { debounce });
+    }
+
+    async function init() {
+      document.getElementById('headerContainer').innerHTML = getHeaderHtml('users');
+      try {
+        const plData = await api('/api/playlists');
+        playlists = plData.playlists.filter(p => p.isOwned !== false).sort((a, b) => a.name.toLowerCase().localeCompare(b.name.toLowerCase()));
+        _cacheTimestamp = plData.cached_at;
+        updateHeaderAgo();
+        if (_cacheInterval) clearInterval(_cacheInterval);
+        _cacheInterval = setInterval(updateHeaderAgo, 30000);
+
+        if (ownerUserId) {
+          try {
+            const u = await api(`/api/users/${encodeURIComponent(ownerUserId)}`);
+            ownerLabel = u.alias || u.name || ownerUserId;
+          } catch { ownerLabel = ownerUserId; }
+        }
+
+        await loadTracks();
+        document.title = `${playlistName} — Spotify Playlist Tools`;
+        render();
+      } catch (err) {
+        document.getElementById('content').innerHTML = `<div class="loading" style="color:#e74c3c">${escHtml(err.message)}</div>`;
+      }
+    }
+
+    // Reads from the owner's cache when available (fast); otherwise Spotify is queried live.
+    async function loadTracks() {
+      const data = await api(`/api/spotify-playlist/${playlistId}/tracks` + (ownerUserId ? `?user=${encodeURIComponent(ownerUserId)}` : ''));
+      cachedAt = data.cachedAt || null;
+      tracks = data.tracks.map((t, i) => ({ ...t, _index: i }));
+      playlistName = data.name || 'Playlist';
+    }
+
+    // Called by updateUserCache() after a successful sync: reload this playlist's tracks in place.
+    window.onUserCacheUpdated = async () => { await loadTracks(); render(); };
+
+    function norm(s) { return (s || '').toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, ''); }
+
+    function visibleTracks() {
+      const f = norm(document.getElementById('filterInput')?.value ?? _initialFilter);
+      let list = tracks;
+      if (f) list = list.filter(t => norm(t.name).includes(f) || norm(t.artist).includes(f));
+      if (hideOwned) list = list.filter(t => (t.alsoIn || []).length === 0);
+      return list;
+    }
+
+    function render() {
+      const rawFilter = document.getElementById('filterInput')?.value ?? _initialFilter;
+      const popThresholdVal = document.getElementById('popThreshold')?.value || '50';
+      const list = [...visibleTracks()].sort((a, b) => {
+        let cmp = 0;
+        if (sortField === 'name') cmp = a.name.toLowerCase().localeCompare(b.name.toLowerCase());
+        else if (sortField === 'artist') cmp = a.artist.toLowerCase().localeCompare(b.artist.toLowerCase());
+        else if (sortField === 'album') cmp = (a.album || '').toLowerCase().localeCompare((b.album || '').toLowerCase());
+        else if (sortField === 'duration_ms') cmp = (a.duration_ms || 0) - (b.duration_ms || 0);
+        else if (sortField === 'popularity') cmp = (a.popularity || 0) - (b.popularity || 0);
+        else if (sortField === 'added_at') cmp = (a.added_at || '').localeCompare(b.added_at || '');
+        else if (sortField === 'release_date') cmp = (a.release_date || '').localeCompare(b.release_date || '');
+        else if (sortField === 'alsoIn') cmp = (a.alsoIn || []).length - (b.alsoIn || []).length;
+        else cmp = a._index - b._index;
+        return sortDir === 'asc' ? cmp : -cmp;
+      });
+
+      const totalMs = tracks.reduce((s, t) => s + (t.duration_ms || 0), 0);
+      const haveCount = tracks.filter(t => (t.alsoIn || []).length > 0).length;
+      const arrow = f => sortField !== f ? '' : (sortDir === 'asc' ? ' &#9650;' : ' &#9660;');
+      const savedTarget = sessionStorage.getItem('detailTargetPlaylist') || '';
+      const targetOptions = playlists.map(p => `<option value="${p.id}">${escHtml(p.name)}</option>`).join('');
+
+      const rows = list.map((t, i) => `
+        <tr>
+          <td><input type="checkbox" ${selected.has(t.uri) ? 'checked' : ''} onchange="toggleTrack('${t.uri}', '${escAttr(t.name)}', '${escAttr(t.artist)}', this.checked)"></td>
+          <td style="color:#888">${i + 1}</td>
+          <td>${escHtml(t.name)}${t.explicit ? '<span class="explicit-badge">E</span>' : ''}</td>
+          <td style="color:#888; font-size:12px">${escHtml(t.artist)}</td>
+          <td style="color:#888; font-size:12px">${escHtml(t.album)}</td>
+          <td style="text-align:center; color:#888">${formatTrackDuration(t.duration_ms)}</td>
+          <td style="text-align:center; color:#888">${t.popularity || '-'}</td>
+          <td style="color:#888; font-size:12px">${t.release_date || '-'}</td>
+          <td style="color:#888; font-size:12px">${formatDate(t.added_at)}</td>
+          <td style="color:#888; font-size:12px">${(t.alsoIn || []).map(escHtml).join(', ')}</td>
+        </tr>`).join('');
+
+      const allChecked = list.length > 0 && list.every(t => selected.has(t.uri));
+
+      document.getElementById('content').innerHTML = `
+        <div style="display:flex; align-items:center; gap:12px; margin-bottom:16px;">
+          <button class="btn btn-secondary btn-small" onclick="history.back()">&#8592; Back</button>
+          <h2 style="color:#1DB954; font-size:20px; flex:1;">${escHtml(playlistName)}${ownerLabel ? ` <span style="color:#666; font-size:13px; font-weight:normal;">by ${escHtml(ownerLabel)}</span>` : ''}</h2>
+          <a class="btn btn-secondary btn-small" href="https://open.spotify.com/playlist/${playlistId}" target="_blank" rel="noopener" style="text-decoration:none;">Open in Spotify</a>
+        </div>
+        ${pageSubhead('Tracks in this playlist. "Also in" shows which of your playlists already have each track.')}
+        ${ownerUserId ? `
+        <div class="banner banner-warning ${!cachedAt || isUserCacheStale(cachedAt) ? 'visible' : ''}">
+          <span>${cachedAt ? `Cached ${timeAgo(cachedAt)}. Data may be outdated.` : 'Loaded live from Spotify (not cached).'}</span>
+          <button class="btn btn-primary btn-small" onclick="updateUserCache([ownerUserId], this)">Update this user</button>
+        </div>
+        ${cachedAt && !isUserCacheStale(cachedAt) ? `<div style="color:#888; font-size:12px; margin-bottom:8px;">Cached ${timeAgo(cachedAt)}</div>` : ''}` : ''}
+        <div class="detail-stats">
+          <div class="detail-stat"><div class="value">${tracks.length}</div><div class="label">Tracks</div></div>
+          <div class="detail-stat"><div class="value">${formatDuration(totalMs)}</div><div class="label">Duration</div></div>
+          <div class="detail-stat"><div class="value">${haveCount}</div><div class="label">Already in your playlists</div></div>
+          <div class="detail-stat"><div class="value">${tracks.length - haveCount}</div><div class="label">New to you</div></div>
+        </div>
+        <div style="display:flex; gap:12px; align-items:center; margin-bottom:12px;">
+          <input type="text" id="filterInput" placeholder="Filter tracks..." oninput="render(); syncUrl(400);" value="${escHtml(rawFilter)}" class="search-input" style="width:300px;">
+          <button class="btn btn-secondary btn-small" onclick="toggleHideOwned()" style="${hideOwned ? 'background:#1DB95433;color:#1DB954;' : ''}">${hideOwned ? '✓ Only new to me' : 'Only new to me'}</button>
+        </div>
+        <div class="action-bar" style="margin-bottom:12px;">
+          <select id="targetPlaylist" class="sort-select" style="width:220px; padding:6px 10px; font-size:13px;" onchange="sessionStorage.setItem('detailTargetPlaylist', this.value)">
+            <option value="">Select target playlist...</option>
+            ${targetOptions}
+          </select>
+          <span id="selectedCount">${selected.size} selected</span>
+          <button class="btn btn-primary btn-small" onclick="addSelected()">Add to Playlist</button>
+          <button class="btn btn-secondary btn-small" onclick="clearSelection()">Clear</button>
+          <span style="margin-left:12px; display:inline-flex; align-items:center; gap:4px;">
+            <input type="number" id="popThreshold" value="${popThresholdVal}" min="0" max="100" style="width:50px; padding:4px 6px; border:1px solid #333; border-radius:4px; background:#252525; color:#e0e0e0; font-size:12px;">
+            <button class="btn btn-secondary btn-small" onclick="selectByPop('above')">Select above</button>
+            <button class="btn btn-secondary btn-small" onclick="selectByPop('below')">Select below</button>
+          </span>
+        </div>
+        <table class="data-table">
+          <thead><tr>
+            <th style="width:40px"><input type="checkbox" ${allChecked ? 'checked' : ''} onchange="toggleAll(this.checked)"></th>
+            <th style="width:40px; cursor:pointer" onclick="sort('index')">#${arrow('index')}</th>
+            <th class="sortable" onclick="sort('name')">Title${arrow('name')}</th>
+            <th class="sortable" onclick="sort('artist')">Artist${arrow('artist')}</th>
+            <th class="sortable" onclick="sort('album')">Album${arrow('album')}</th>
+            <th class="sortable" style="text-align:center" onclick="sort('duration_ms')">Dur${arrow('duration_ms')}</th>
+            <th class="sortable" style="text-align:center" onclick="sort('popularity')">Pop${arrow('popularity')}</th>
+            <th class="sortable" onclick="sort('release_date')">Released${arrow('release_date')}</th>
+            <th class="sortable" onclick="sort('added_at')">Added${arrow('added_at')}</th>
+            <th class="sortable" onclick="sort('alsoIn')">Also in${arrow('alsoIn')}</th>
+          </tr></thead>
+          <tbody>${rows}</tbody>
+        </table>
+      `;
+
+      if (savedTarget) document.getElementById('targetPlaylist').value = savedTarget;
+      const filterEl = document.getElementById('filterInput');
+      if (filterEl && document.activeElement !== filterEl) { filterEl.focus(); filterEl.setSelectionRange(filterEl.value.length, filterEl.value.length); }
+    }
+
+    function sort(field) {
+      if (sortField === field) sortDir = sortDir === 'asc' ? 'desc' : 'asc';
+      else { sortField = field; sortDir = ['popularity', 'added_at', 'duration_ms', 'alsoIn'].includes(field) ? 'desc' : 'asc'; }
+      syncUrl();
+      render();
+    }
+
+    function toggleHideOwned() { hideOwned = !hideOwned; syncUrl(); render(); }
+
+    function toggleTrack(uri, name, artist, checked) {
+      if (checked) selected.set(uri, { name, artist }); else selected.delete(uri);
+      document.getElementById('selectedCount').textContent = `${selected.size} selected`;
+    }
+    function toggleAll(checked) {
+      for (const t of visibleTracks()) { if (checked) selected.set(t.uri, { name: t.name, artist: t.artist }); else selected.delete(t.uri); }
+      render();
+    }
+    function clearSelection() { selected.clear(); render(); }
+    function selectByPop(direction) {
+      const threshold = parseInt(document.getElementById('popThreshold')?.value || '50', 10);
+      for (const t of visibleTracks()) {
+        const pop = t.popularity || 0;
+        if (direction === 'above' ? pop >= threshold : pop < threshold) selected.set(t.uri, { name: t.name, artist: t.artist });
+      }
+      render();
+    }
+
+    async function addSelected() {
+      const targetId = document.getElementById('targetPlaylist').value;
+      if (!targetId) { showToast('Select a target playlist first.', true); return; }
+      if (selected.size === 0) { showToast('No tracks selected.', true); return; }
+      const targetName = document.getElementById('targetPlaylist').selectedOptions[0]?.text || '';
+      try {
+        const data = await addTracksWithDuplicateCheck(targetId, [...selected.keys()], targetName);
+        if (!data) return;
+        showToast(data.message);
+        clearSelection();
+      } catch (err) { showToast(err.message, true); }
+    }
+
+    init();
+  </script>
+</body>
+</html>

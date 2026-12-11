@@ -1,0 +1,158 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Users — Spotify Playlist Tools</title>
+  <link rel="stylesheet" href="/shared.css">
+</head>
+<body>
+  <div id="headerContainer"></div>
+
+  <div class="main">
+    <div style="display:flex; gap:12px; align-items:center; margin-bottom:16px; flex-wrap:wrap;">
+      <h2 style="color:#1DB954; margin:0;">Users</h2>
+      <input type="text" id="filterInput" placeholder="Filter users..." class="search-input" style="width:250px;" oninput="renderUsers()">
+      <input type="text" id="addInput" placeholder="Add user: ID or profile link" class="search-input" style="width:300px;" onkeydown="if (event.key === 'Enter') addFriend()">
+      <button class="btn btn-primary btn-small" onclick="addFriend()">Add</button>
+      <button class="btn btn-secondary btn-small" id="updateAllBtn" onclick="updateUserCache(null, this)">Update all users</button>
+      <span id="userCount" style="color:#888; font-size:13px;"></span>
+      <p class="page-subhead" style="width:100%; flex-basis:100%;">Owners of playlists you've saved, plus users you add by hand. Spotify doesn't expose who you follow, and only public playlists are visible.</p>
+    </div>
+
+    <div class="banner banner-warning" id="staleUsersWarning">
+      <span id="staleUsersText"></span>
+      <button class="btn btn-primary btn-small" onclick="updateUserCache(null, this)">Update all users</button>
+    </div>
+
+    <div id="content">
+      <div class="loading"><span class="spinner"></span> Loading users...</div>
+    </div>
+  </div>
+
+  <div class="toast" id="toast"></div>
+
+  <script src="/shared.js"></script>
+  <script>
+    let users = [];
+
+    async function init() {
+      document.getElementById('headerContainer').innerHTML = getHeaderHtml('users');
+      try {
+        await loadUsers();
+      } catch (err) {
+        document.getElementById('content').innerHTML = `<div class="loading" style="color:#e74c3c">${escHtml(err.message)}</div>`;
+      }
+    }
+
+    async function loadUsers() {
+      const data = await api('/api/users');
+      users = data.users;
+      _cacheTimestamp = data.cached_at;
+      updateHeaderAgo();
+      if (_cacheInterval) clearInterval(_cacheInterval);
+      _cacheInterval = setInterval(updateHeaderAgo, 30000);
+      renderUsers();
+      resolveMissingNames();
+    }
+
+    // Fetch display names once for users that don't have one yet; the server remembers them.
+    async function resolveMissingNames() {
+      const missing = users.filter(u => !u.name).map(u => u.id);
+      if (missing.length === 0) return;
+      try {
+        const data = await api('/api/users/resolve-names', { method: 'POST', body: JSON.stringify({ ids: missing }) });
+        for (const u of users) if (data.names[u.id]) u.name = data.names[u.id];
+        renderUsers();
+      } catch (err) { /* names are cosmetic; the ID still shows */ }
+    }
+
+    function renderUsers() {
+      const filter = (document.getElementById('filterInput')?.value || '').toLowerCase();
+      const list = users
+        .filter(u => !filter || u.id.toLowerCase().includes(filter) || (u.name || '').toLowerCase().includes(filter) || (u.alias || '').toLowerCase().includes(filter))
+        .sort((a, b) => (b.isFriend - a.isFriend) || (b.savedPlaylists.length - a.savedPlaylists.length) || (a.alias || a.name || a.id).localeCompare(b.alias || b.name || b.id));
+      document.getElementById('userCount').textContent = `${list.length} user${list.length === 1 ? '' : 's'}`;
+
+      // Users with no cache, or a cache older than a week. Names with spaces can't be synced (not real IDs).
+      const syncable = users.filter(u => !/\s/.test(u.id));
+      const uncached = syncable.filter(u => !u.cachedAt).length;
+      const outdated = syncable.filter(u => u.cachedAt && isUserCacheStale(u.cachedAt)).length;
+      const banner = document.getElementById('staleUsersWarning');
+      if (uncached || outdated) {
+        const parts = [];
+        if (uncached) parts.push(`${uncached} not cached yet`);
+        if (outdated) parts.push(`${outdated} more than a week old`);
+        document.getElementById('staleUsersText').textContent = `User data: ${parts.join(', ')}.`;
+        banner.classList.add('visible');
+      } else {
+        banner.classList.remove('visible');
+      }
+
+      if (list.length === 0) {
+        document.getElementById('content').innerHTML = '<div class="loading">No users found.</div>';
+        return;
+      }
+
+      const rows = list.map(u => `
+        <tr>
+          <td><a href="/user/${encodeURIComponent(u.id)}" style="color:#1DB954; text-decoration:none;">${escHtml(u.alias || u.name || u.id)}</a>${(u.alias || u.name) && (u.alias || u.name) !== u.id ? ` <span style="color:#666; font-size:11px;">${escHtml(u.alias && u.name && u.alias !== u.name ? u.name + ' · ' : '')}${escHtml(u.id)}</span>` : ''}<button class="btn-icon" title="Set nickname" onclick="editAlias('${escAttr(u.id)}')">&#9998;</button>${u.isFriend ? ' <span style="color:#f39c12; font-size:11px;">pinned</span>' : ''}</td>
+          <td style="text-align:center; color:#888" title="Public playlists, as of the last update">${u.playlistCount ?? '\u2014'}</td>
+          <td style="text-align:center; color:#888">${u.savedPlaylists.length}</td>
+          <td style="color:#888; font-size:12px">${u.savedPlaylists.slice(0, 3).map(p => escHtml(p.name)).join(', ')}${u.savedPlaylists.length > 3 ? ', …' : ''}</td>
+          <td style="font-size:12px; white-space:nowrap; color:${/\s/.test(u.id) ? '#555' : (!u.cachedAt || isUserCacheStale(u.cachedAt)) ? '#f39c12' : '#888'}">${/\s/.test(u.id) ? 'n/a' : u.cachedAt ? timeAgo(u.cachedAt) : 'not cached'}${/\s/.test(u.id) ? '' : ` <button class="btn-icon" title="Update this user" onclick="updateUserCache(['${escAttr(u.id)}'], this)">&#8635;</button>`}</td>
+          <td>${u.isFriend ? `<button class="btn-icon" title="Unpin" onclick="removeFriend('${escAttr(u.id)}')">&#10005;</button>` : ''}</td>
+        </tr>`).join('');
+
+      document.getElementById('content').innerHTML = `
+        <table class="data-table">
+          <thead><tr>
+            <th>User</th>
+            <th style="text-align:center; width:100px">Playlists</th>
+            <th style="text-align:center; width:140px">Saved by you</th>
+            <th>Playlists you've saved</th>
+            <th style="width:140px">Cached</th>
+            <th style="width:40px"></th>
+          </tr></thead>
+          <tbody>${rows}</tbody>
+        </table>`;
+    }
+
+    // Called by updateUserCache() after a successful sync, so the list refreshes in place.
+    window.onUserCacheUpdated = loadUsers;
+
+    async function addFriend() {
+      const input = document.getElementById('addInput');
+      const value = input.value.trim();
+      if (!value) return;
+      try {
+        const added = await api('/api/friends', { method: 'POST', body: JSON.stringify({ user: value }) });
+        input.value = '';
+        showToast('User added.');
+        await loadUsers();
+        await updateUserCache([added.id]); // pull their playlists right away
+      } catch (err) { showToast(err.message, true); }
+    }
+
+    async function editAlias(id) {
+      const u = users.find(x => x.id === id);
+      const next = prompt(`Nickname for ${u.name || u.id} (leave empty to clear):`, u.alias || '');
+      if (next === null) return;
+      try {
+        const data = await api(`/api/users/${encodeURIComponent(id)}/alias`, { method: 'PUT', body: JSON.stringify({ alias: next }) });
+        u.alias = data.alias;
+        renderUsers();
+      } catch (err) { showToast(err.message, true); }
+    }
+
+    async function removeFriend(id) {
+      try {
+        await api(`/api/friends/${encodeURIComponent(id)}`, { method: 'DELETE' });
+        await loadUsers();
+      } catch (err) { showToast(err.message, true); }
+    }
+
+    init();
+  </script>
+</body>
+</html>

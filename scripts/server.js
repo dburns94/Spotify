@@ -54,6 +54,9 @@ app.get('/genre/:name', (req, res) => res.sendFile(path.join(UI_DIR, 'genre.html
 app.get('/billboard', (req, res) => res.sendFile(path.join(UI_DIR, 'billboard.html')));
 app.get('/duplicates', (req, res) => res.sendFile(path.join(UI_DIR, 'duplicates.html')));
 app.get('/search', (req, res) => res.sendFile(path.join(UI_DIR, 'search.html')));
+app.get('/users', (req, res) => res.sendFile(path.join(UI_DIR, 'users.html')));
+app.get('/user/:id', (req, res) => res.sendFile(path.join(UI_DIR, 'user.html')));
+app.get('/user-playlist/:id', (req, res) => res.sendFile(path.join(UI_DIR, 'user-playlist.html')));
 
 // Static files (CSS, JS)
 app.use(express.static(UI_DIR));
@@ -198,7 +201,7 @@ app.get('/api/auth-status', (req, res) => {
     if (expired && !token.refresh_token) {
       return res.json({ authenticated: false, message: 'Token expired. Login required.' });
     }
-    // Has refresh token or not expired — good to go
+    // Has refresh token or not expired â€” good to go
     res.json({ authenticated: true });
   } catch {
     res.json({ authenticated: false, message: 'Token file corrupted. Login required.' });
@@ -261,7 +264,11 @@ async function getPlaylistTracks(playlistId, accessToken) {
 
   while (url) {
     const res = await spotifyFetch(url, accessToken);
-    if (!res.ok) throw new Error(`Failed to get tracks: ${res.status}`);
+    if (!res.ok) {
+      const err = new Error(`Failed to get tracks: ${res.status}`);
+      err.status = res.status;
+      throw err;
+    }
     const data = await res.json();
     for (const item of data.items) {
       if (item.track && item.track.id) {
@@ -509,7 +516,7 @@ function startCacheJob() {
   return job;
 }
 
-// Start a cache update (smart sync). Returns immediately — progress is streamed
+// Start a cache update (smart sync). Returns immediately â€” progress is streamed
 // from /api/cache/progress so the UI can show which playlist is being pulled.
 app.post('/api/cache', (req, res) => {
   const alreadyRunning = !!(cacheJob && cacheJob.running);
@@ -790,7 +797,7 @@ app.post('/api/combine', async (req, res) => {
 
     res.json({
       success: true,
-      message: `"${playlistName}" — ${uris.length} tracks (shuffled).`,
+      message: `"${playlistName}" â€” ${uris.length} tracks (shuffled).`,
       playlistName,
       trackCount: uris.length,
     });
@@ -868,6 +875,581 @@ app.get('/api/playlist/:id/tracks', (req, res) => {
   res.json({ name: pl.name, id: pl.id, tracks });
 });
 
+// --- Users (playlist owners + manually added friends) ---
+// Spotify's API can't list who you follow, so "users" are the owners of playlists
+// in the cache plus IDs you add by hand. Only public data is visible for others.
+// One file holds everything we know about other users, keyed by Spotify user ID:
+//   { "<id>": { "name": "Spotify display name", "alias": "your nickname", "pinned": true } }
+// Missing keys mean "not set". Entries with nothing set are removed.
+const DATA_DIR = path.resolve(__dirname, '..', 'data');
+const USERS_FILE = path.join(DATA_DIR, `users-${PROFILE}.json`);
+
+function readJson(file, fallback) {
+  if (!fs.existsSync(file)) return fallback;
+  try { return JSON.parse(fs.readFileSync(file, 'utf-8')); } catch { return fallback; }
+}
+
+function loadUserStore() {
+  return readJson(USERS_FILE, {});
+}
+
+function updateUser(id, patch) {
+  const store = loadUserStore();
+  const entry = { ...store[id] };
+  for (const [key, value] of Object.entries(patch)) {
+    if (value === undefined) continue;
+    if (value === '' || value === false || value === null) delete entry[key];
+    else entry[key] = value;
+  }
+  if (Object.keys(entry).length === 0) delete store[id]; else store[id] = entry;
+  fs.writeFileSync(USERS_FILE, JSON.stringify(store, null, 2));
+}
+
+// One-time merge of the earlier three-file layout (friends / user-names / user-aliases)
+(function migrateLegacyUserFiles() {
+  if (fs.existsSync(USERS_FILE)) return;
+  const legacy = {
+    friends: path.join(DATA_DIR, `friends-${PROFILE}.json`),
+    names: path.join(DATA_DIR, `user-names-${PROFILE}.json`),
+    aliases: path.join(DATA_DIR, `user-aliases-${PROFILE}.json`),
+  };
+  if (!Object.values(legacy).some(f => fs.existsSync(f))) return;
+
+  const store = {};
+  const entryFor = id => (store[id] = store[id] || {});
+  for (const id of readJson(legacy.friends, [])) entryFor(id).pinned = true;
+  for (const [id, name] of Object.entries(readJson(legacy.names, {}))) if (name) entryFor(id).name = name;
+  for (const [id, alias] of Object.entries(readJson(legacy.aliases, {}))) if (alias) entryFor(id).alias = alias;
+
+  fs.writeFileSync(USERS_FILE, JSON.stringify(store, null, 2));
+  for (const f of Object.values(legacy)) if (fs.existsSync(f)) fs.unlinkSync(f);
+  console.log(`Migrated user data into ${path.basename(USERS_FILE)}`);
+})();
+
+// --- Users debug log ---
+// Every Spotify call made for the Users feature is logged (JSON lines) to
+// data/logs/users-<profile>.log and the server console, with status code, timing and,
+// for failures, the start of Spotify's response body. Rotates at 1 MB.
+const LOG_DIR = path.join(DATA_DIR, 'logs');
+const USERS_LOG = path.join(LOG_DIR, `users-${PROFILE}.log`);
+const USERS_LOG_MAX_BYTES = 1024 * 1024;
+
+function userLog(entry) {
+  const line = JSON.stringify({ t: new Date().toISOString(), ...entry });
+  console.log(`  [users] ${line}`);
+  try {
+    fs.mkdirSync(LOG_DIR, { recursive: true });
+    if (fs.existsSync(USERS_LOG) && fs.statSync(USERS_LOG).size > USERS_LOG_MAX_BYTES) {
+      fs.renameSync(USERS_LOG, USERS_LOG + '.old');
+    }
+    fs.appendFileSync(USERS_LOG, line + '\n');
+  } catch {}
+}
+
+async function userApiFetch(label, url, accessToken, options) {
+  const started = Date.now();
+  const shortUrl = url.replace('https://api.spotify.com/v1', '');
+  const method = options?.method || 'GET';
+  try {
+    const res = await spotifyFetch(url, accessToken, options);
+    const entry = { label, method, url: shortUrl, status: res.status, ms: Date.now() - started };
+    if (!res.ok) {
+      try { entry.body = (await res.clone().text()).slice(0, 300); } catch {}
+    }
+    userLog(entry);
+    return res;
+  } catch (err) {
+    userLog({ label, method, url: shortUrl, error: err.message, ms: Date.now() - started });
+    throw err;
+  }
+}
+
+// --- Per-user cache ---
+// data/user-cache-<profile>/<userId>.json holds one user's profile, public playlist
+// list and (when readable) each playlist's tracks. Syncing compares snapshot_id so only
+// new or changed playlists are re-downloaded. Safe to delete; it rebuilds on update.
+const USER_CACHE_DIR = path.join(DATA_DIR, `user-cache-${PROFILE}`);
+
+function userCacheFile(id) {
+  return path.join(USER_CACHE_DIR, encodeURIComponent(id).replace(/\./g, '%2E') + '.json');
+}
+
+function loadUserCache(id) {
+  return readJson(userCacheFile(id), null);
+}
+
+function saveUserCache(id, data) {
+  fs.mkdirSync(USER_CACHE_DIR, { recursive: true });
+  const file = userCacheFile(id);
+  const tmp = file + '.tmp';
+  fs.writeFileSync(tmp, JSON.stringify(data));
+  fs.renameSync(tmp, file);
+  return fs.statSync(file).size;
+}
+
+// Users shown on the Users page: owners of playlists in your cache (except you) plus pinned users.
+function collectUsers(cache) {
+  const mine = currentUserOwnerIds(cache);
+  const users = new Map();
+  for (const p of cache.user_playlists) {
+    if (!p.owner || mine.has(p.owner)) continue;
+    const u = users.get(p.owner) || { id: p.owner, savedPlaylists: [], isFriend: false };
+    u.savedPlaylists.push({ id: p.id, name: p.name, tracks: p.tracks.length });
+    users.set(p.owner, u);
+  }
+  const store = loadUserStore();
+  for (const [id, info] of Object.entries(store)) {
+    if (info.pinned && !users.has(id)) users.set(id, { id, savedPlaylists: [], isFriend: false });
+  }
+  for (const u of users.values()) {
+    const info = store[u.id] || {};
+    u.isFriend = !!info.pinned;
+    u.name = info.name || '';
+    u.alias = info.alias || '';
+  }
+  return users;
+}
+
+// Pull one user's profile and playlists from Spotify into their cache file.
+// `emit` sends progress events in the same shape the own-cache progress window understands.
+async function syncUserCache(id, accessToken, emit, label, totals) {
+  const enc = encodeURIComponent(id);
+
+  const profileRes = await userApiFetch('sync: profile', `https://api.spotify.com/v1/users/${enc}`, accessToken);
+  if (!profileRes.ok) throw new Error(`profile lookup returned ${profileRes.status}`);
+  const profile = await profileRes.json();
+  updateUser(id, { name: profile.display_name || id });
+
+  const listed = [];
+  let url = `https://api.spotify.com/v1/users/${enc}/playlists?limit=50`;
+  while (url) {
+    const r = await userApiFetch('sync: playlists', url, accessToken);
+    if (!r.ok) throw new Error(`playlist list returned ${r.status}`);
+    const data = await r.json();
+    for (const p of data.items || []) if (p) listed.push(p);
+    url = data.next;
+    if (url) await sleep(100);
+  }
+
+  const previous = loadUserCache(id);
+  const prevById = new Map((previous?.playlists || []).map(p => [p.id, p]));
+
+  const entries = [];
+  const toFetch = []; // { entry, kind }
+  for (const p of listed) {
+    const entry = {
+      id: p.id,
+      name: p.name,
+      description: p.description || '',
+      image: p.images?.[0]?.url || null,
+      url: p.external_urls?.spotify || `https://open.spotify.com/playlist/${p.id}`,
+      tracks_total: p.tracks?.total ?? p.items?.total ?? null,
+      snapshot_id: p.snapshot_id || null,
+      tracks: null,
+    };
+    const old = prevById.get(p.id);
+    if (!old) {
+      toFetch.push({ entry, kind: 'new' });
+    } else if (!entry.snapshot_id || old.snapshot_id !== entry.snapshot_id) {
+      toFetch.push({ entry, kind: 'changed' });
+    } else if (!old.tracks && !old.tracks_blocked) {
+      toFetch.push({ entry, kind: 'changed' }); // earlier fetch failed for a transient reason
+    } else {
+      entry.tracks = old.tracks;
+      entry.tracks_error = old.tracks_error;
+      entry.tracks_blocked = old.tracks_blocked;
+    }
+    entries.push(entry);
+  }
+
+  const listedIds = new Set(listed.map(p => p.id));
+  const removed = (previous?.playlists || []).filter(p => !listedIds.has(p.id)).map(p => p.name);
+
+  const changedCount = toFetch.filter(f => f.kind === 'changed').length;
+  const newCount = toFetch.filter(f => f.kind === 'new').length;
+  emit({ phase: 'listed', label, total: listed.length });
+  emit({ phase: 'plan', label, changed: changedCount, new: newCount, unchanged: listed.length - toFetch.length, deleted: removed.length, toFetch: toFetch.length });
+  if (removed.length) emit({ phase: 'removed', names: removed });
+  if (toFetch.length === 0) emit({ phase: 'up-to-date', label });
+
+  try {
+    for (let i = 0; i < toFetch.length; i++) {
+      const { entry, kind } = toFetch[i];
+      emit({ phase: 'playlist', kind, name: entry.name, tracks: entry.tracks_total ?? '?', current: i + 1, total: toFetch.length });
+      const started = Date.now();
+      try {
+        entry.tracks = await getPlaylistTracks(entry.id, accessToken);
+        userLog({ label: 'sync: tracks', user: id, playlist: entry.id, tracks: entry.tracks.length, ms: Date.now() - started });
+        emit({ phase: 'playlist-done', kind, name: entry.name, tracks: entry.tracks.length, current: i + 1, total: toFetch.length });
+      } catch (err) {
+        entry.tracks = null;
+        entry.tracks_error = err.message;
+        entry.tracks_blocked = err.status === 403 || err.status === 404;
+        userLog({ label: 'sync: tracks', user: id, playlist: entry.id, error: err.message, ms: Date.now() - started });
+        emit({ phase: 'playlist-error', name: entry.name, message: err.message, current: i + 1, total: toFetch.length });
+      }
+      await sleep(100);
+    }
+  } finally {
+    // Save whatever was fetched, even if the run was interrupted.
+    const bytes = saveUserCache(id, {
+      id,
+      fetched_at: new Date().toISOString(),
+      profile: {
+        name: profile.display_name || id,
+        image: profile.images?.[0]?.url || null,
+        followers: profile.followers?.total ?? null,
+        url: profile.external_urls?.spotify || `https://open.spotify.com/user/${enc}`,
+      },
+      playlists: entries,
+    });
+    updateUser(id, { playlistCount: entries.length });
+    totals.bytes += bytes;
+    totals.playlists += entries.length;
+    totals.tracks += entries.reduce((s, p) => s + (p.tracks?.length || 0), 0);
+  }
+}
+
+// One sync job at a time. In-process (no child process); progress is buffered on the
+// job so a client that connects after the job starts still sees every event.
+let userSyncJob = null;
+
+function startUserSyncJob(requestedIds) {
+  if (userSyncJob && userSyncJob.running) return { job: userSyncJob, started: false };
+
+  const job = { running: true, events: [], error: null, listeners: new Set() };
+  userSyncJob = job;
+
+  const emit = (event) => {
+    job.events.push(event);
+    const payload = `data: ${JSON.stringify(event)}\n\n`;
+    for (const res of job.listeners) { try { res.write(payload); } catch {} }
+  };
+
+  (async () => {
+    const totals = { bytes: 0, playlists: 0, tracks: 0, failed: 0 };
+    try {
+      let ids = requestedIds;
+      if (!ids) {
+        const cache = loadCache();
+        // Owners stored as display names (they contain spaces) aren't valid Spotify IDs
+        ids = cache ? [...collectUsers(cache).keys()].filter(id => !/\s/.test(id)) : [];
+      }
+      const accessToken = await authenticate();
+      const store = loadUserStore();
+      userLog({ label: 'sync: start', users: ids.length });
+
+      for (let i = 0; i < ids.length; i++) {
+        const id = ids[i];
+        const label = store[id]?.alias || store[id]?.name || id;
+        emit({ phase: 'user', name: label, current: i + 1, total: ids.length });
+        try {
+          await syncUserCache(id, accessToken, emit, ids.length > 1 ? label : '', totals);
+        } catch (err) {
+          totals.failed++;
+          userLog({ label: 'sync: user failed', user: id, error: err.message });
+          emit({ phase: 'user-error', name: label, message: err.message });
+        }
+      }
+
+      userLog({ label: 'sync: done', ...totals });
+      emit({ phase: 'complete', playlists: totals.playlists, tracks: totals.tracks, sizeMB: (totals.bytes / 1024 / 1024).toFixed(2), failed: totals.failed, users: ids.length });
+    } catch (err) {
+      job.error = err.message;
+      userLog({ label: 'sync: fatal', error: err.message });
+      emit({ phase: 'error', message: err.message });
+    } finally {
+      job.running = false;
+      for (const res of job.listeners) { try { res.end(); } catch {} }
+      job.listeners.clear();
+    }
+  })();
+
+  return { job, started: true };
+}
+
+// Start syncing. Body: { ids?: string[] }. Omit ids to sync every user on the Users page.
+app.post('/api/users-cache', (req, res) => {
+  const ids = Array.isArray(req.body?.ids)
+    ? req.body.ids.filter(x => typeof x === 'string' && x).slice(0, 500)
+    : null;
+  const { started } = startUserSyncJob(ids);
+  res.json({ success: true, started, alreadyRunning: !started });
+});
+
+app.get('/api/users-cache/progress', (req, res) => {
+  res.writeHead(200, {
+    'Content-Type': 'text/event-stream',
+    'Cache-Control': 'no-cache',
+    Connection: 'keep-alive',
+    'X-Accel-Buffering': 'no',
+  });
+  if (typeof res.flushHeaders === 'function') res.flushHeaders();
+
+  const job = userSyncJob;
+  if (!job) {
+    res.write(`data: ${JSON.stringify({ phase: 'idle' })}\n\n`);
+    return res.end();
+  }
+  for (const event of job.events) res.write(`data: ${JSON.stringify(event)}\n\n`);
+  if (!job.running) return res.end();
+
+  job.listeners.add(res);
+  const keepAlive = setInterval(() => { try { res.write(': keep-alive\n\n'); } catch {} }, 20000);
+  req.on('close', () => { clearInterval(keepAlive); job.listeners.delete(res); });
+});
+
+// Polling fallback, same contract as /api/cache/status
+app.get('/api/users-cache/status', (req, res) => {
+  if (!userSyncJob) return res.json({ running: false, error: null, events: [], nextIndex: 0 });
+  const since = Math.max(0, parseInt(req.query.since, 10) || 0);
+  res.json({
+    running: userSyncJob.running,
+    error: userSyncJob.error,
+    events: userSyncJob.events.slice(since),
+    nextIndex: userSyncJob.events.length,
+  });
+});
+
+// Accepts a bare ID, spotify:user:ID, or https://open.spotify.com/user/ID?si=...
+function parseUserId(input) {
+  const s = String(input || '').trim();
+  const m = s.match(/(?:spotify:user:|open\.spotify\.com\/user\/)([^?/#\s]+)/i);
+  const id = decodeURIComponent(m ? m[1] : s);
+  return /^[\w.\-~%+@ ]{1,100}$/.test(id) ? id : null;
+}
+
+// Owner IDs that belong to the current user (most common owner, plus "You")
+function currentUserOwnerIds(cache) {
+  const counts = new Map();
+  for (const p of cache.user_playlists) if (p.owner) counts.set(p.owner, (counts.get(p.owner) || 0) + 1);
+  const ids = new Set(['You']);
+  const sorted = [...counts.entries()].sort((a, b) => b[1] - a[1]);
+  if (sorted.length) ids.add(sorted[0][0]);
+  if (sorted.length > 1 && sorted[1][1] > sorted.length * 0.2) ids.add(sorted[1][0]);
+  return ids;
+}
+
+app.get('/api/users', (req, res) => {
+  const cache = loadCache();
+  if (!cache) return res.status(404).json({ error: 'No cache found. Run npm run cache first.' });
+
+  const users = collectUsers(cache);
+  for (const u of users.values()) {
+    // File mtime == last sync time; avoids parsing every user's (large) cache file here.
+    try { u.cachedAt = fs.statSync(userCacheFile(u.id)).mtime.toISOString(); } catch { u.cachedAt = null; }
+    // Their total public playlists, as of the last sync. Stored on sync; for caches
+    // written before that, read it from the cache file once. Null if never synced.
+    const stored = loadUserStore()[u.id]?.playlistCount;
+    u.playlistCount = stored ?? (u.cachedAt ? (loadUserCache(u.id)?.playlists?.length ?? null) : null);
+  }
+  res.json({ users: [...users.values()], cached_at: cache.cached_at });
+});
+
+// Set or clear (empty string) a nickname for a user
+app.put('/api/users/:id/alias', (req, res) => {
+  const alias = String(req.body.alias || '').trim().slice(0, 60);
+  updateUser(req.params.id, { alias });
+  res.json({ success: true, alias });
+});
+
+// Look up display names for users that don't have one stored yet (one-time per user)
+app.post('/api/users/resolve-names', async (req, res) => {
+  try {
+    const ids = Array.isArray(req.body.ids) ? req.body.ids.slice(0, 200) : [];
+    const namesOf = () => Object.fromEntries(Object.entries(loadUserStore()).filter(([, u]) => u.name).map(([id, u]) => [id, u.name]));
+    const store = loadUserStore();
+    const missing = ids.filter(id => typeof id === 'string' && id && !store[id]?.name);
+    if (missing.length === 0) return res.json({ names: namesOf() });
+
+    const accessToken = await authenticate();
+    for (const id of missing) {
+      const r = await userApiFetch('resolve-name', `https://api.spotify.com/v1/users/${encodeURIComponent(id)}`, accessToken);
+      if (r.ok) {
+        const p = await r.json();
+        updateUser(id, { name: p.display_name || id });
+      } else if (r.status === 400 || r.status === 404) {
+        // Not a real user ID (the cache sometimes stores a display name as the owner).
+        // Remember it as its own name so we don't look it up on every page load.
+        updateUser(id, { name: id });
+      }
+      await sleep(100);
+    }
+    res.json({ names: namesOf() });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.post('/api/friends', async (req, res) => {
+  try {
+    const id = parseUserId(req.body.user);
+    if (!id) return res.status(400).json({ error: 'Enter a Spotify user ID, URI, or profile link.' });
+
+    const accessToken = await authenticate();
+    const profileRes = await userApiFetch('add-user', `https://api.spotify.com/v1/users/${encodeURIComponent(id)}`, accessToken);
+    if (profileRes.status === 404) return res.status(404).json({ error: `No Spotify user "${id}".` });
+    if (!profileRes.ok) throw new Error(`Spotify returned ${profileRes.status} looking up that user.`);
+
+    const profile = await profileRes.json();
+    const name = profile.display_name || profile.id;
+    updateUser(profile.id, { name, pinned: true });
+    res.json({ success: true, id: profile.id, name });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.delete('/api/friends/:id', (req, res) => {
+  updateUser(req.params.id, { pinned: false });
+  res.json({ success: true });
+});
+
+// Probe every Spotify call the Users feature depends on for one user and report
+// which work. Open in the browser: /api/users/diagnose/<userId>
+// Results are also written to the users log.
+app.get('/api/users/diagnose/:id', async (req, res) => {
+  const results = [];
+  try {
+    const accessToken = await authenticate();
+    const id = encodeURIComponent(req.params.id);
+
+    const check = async (label, url) => {
+      const r = await userApiFetch(`diagnose: ${label}`, url, accessToken);
+      let json = null;
+      let detail = '';
+      if (r.ok) json = await r.json().catch(() => null);
+      else detail = (await r.text().catch(() => '')).slice(0, 200);
+      results.push({ check: label, ok: r.ok, status: r.status, detail });
+      return json;
+    };
+
+    await check('user profile', `https://api.spotify.com/v1/users/${id}`);
+    const list = await check('user playlists', `https://api.spotify.com/v1/users/${id}/playlists?limit=5`);
+
+    const first = (list?.items || []).find(Boolean);
+    if (!first) {
+      results.push({ check: 'sample playlist', ok: false, status: null, detail: 'No playlist returned to test with.' });
+    } else {
+      results.push({ check: 'snapshot_id present in playlist listing', ok: !!first.snapshot_id, status: null, detail: first.snapshot_id ? '' : 'Missing, so change detection would not work.' });
+      await check('playlist metadata', `https://api.spotify.com/v1/playlists/${first.id}?fields=id,name,snapshot_id`);
+      await check('playlist tracks via /tracks', `https://api.spotify.com/v1/playlists/${first.id}/tracks?limit=1&fields=total,items(track(id,name))`);
+      await check('playlist tracks via /items', `https://api.spotify.com/v1/playlists/${first.id}/items?limit=1`);
+    }
+
+    userLog({ label: 'diagnose summary', user: req.params.id, playlist: first?.name || null, passed: results.filter(r => r.ok).length, failed: results.filter(r => !r.ok).length });
+    res.json({ user: req.params.id, samplePlaylist: first ? { id: first.id, name: first.name } : null, results });
+  } catch (err) {
+    userLog({ label: 'diagnose', user: req.params.id, error: err.message });
+    res.status(500).json({ error: err.message, results });
+  }
+});
+
+// Profile + public playlists for one user, served from the per-user cache.
+// Nothing is fetched from Spotify here; use POST /api/users-cache to (re)sync.
+app.get('/api/users/:id', (req, res) => {
+  const id = req.params.id;
+  const cached = loadUserCache(id);
+  const info = loadUserStore()[id] || {};
+  const savedIds = new Set((loadCache()?.user_playlists || []).map(p => p.id));
+
+  res.json({
+    id,
+    name: cached?.profile?.name || info.name || id,
+    image: cached?.profile?.image || null,
+    followers: cached?.profile?.followers ?? null,
+    url: cached?.profile?.url || `https://open.spotify.com/user/${encodeURIComponent(id)}`,
+    alias: info.alias || '',
+    isFriend: !!info.pinned,
+    cachedAt: cached?.fetched_at || null,
+    playlists: (cached?.playlists || []).map(p => ({
+      id: p.id,
+      name: p.name,
+      description: p.description,
+      image: p.image,
+      url: p.url,
+      tracks: p.tracks ? p.tracks.length : p.tracks_total,
+      tracksCached: !!p.tracks,
+      tracksError: p.tracks_error || null,
+      saved: savedIds.has(p.id),
+    })),
+    playlistsError: null,
+  });
+});
+
+// Tracks of a playlist you don't necessarily own, with "also in" cross-references against
+// your own playlists. Pass ?user=<ownerId> to read from that user's cache; otherwise
+// (or if the playlist isn't cached) it is fetched live from Spotify.
+app.get('/api/spotify-playlist/:id/tracks', async (req, res) => {
+  try {
+    const playlistId = req.params.id;
+    let tracks = null;
+    let name = '';
+    let owner = '';
+    let cachedAt = null;
+
+    const userId = typeof req.query.user === 'string' ? req.query.user : '';
+    const cachedUser = userId ? loadUserCache(userId) : null;
+    const cachedPlaylist = cachedUser?.playlists?.find(p => p.id === playlistId);
+    if (cachedPlaylist?.tracks) {
+      tracks = cachedPlaylist.tracks;
+      name = cachedPlaylist.name;
+      owner = userId;
+      cachedAt = cachedUser.fetched_at;
+    }
+
+    if (!tracks) {
+      const accessToken = await authenticate();
+      const started = Date.now();
+      try {
+        tracks = await getPlaylistTracks(playlistId, accessToken);
+        userLog({ label: 'playlist-tracks', playlist: playlistId, tracks: tracks.length, ms: Date.now() - started });
+      } catch (err) {
+        userLog({ label: 'playlist-tracks', playlist: playlistId, error: err.message, ms: Date.now() - started });
+        throw err;
+      }
+      const metaRes = await userApiFetch('playlist-meta', `https://api.spotify.com/v1/playlists/${playlistId}?fields=name,owner(id,display_name)`, accessToken);
+      if (metaRes.ok) {
+        const meta = await metaRes.json();
+        name = meta.name || '';
+        owner = meta.owner?.id || '';
+      }
+    }
+
+    // Which of your own playlists already contain each track (cross-playlist comparison)
+    const cache = loadCache();
+    const xref = new Map();
+    for (const pl of cache?.user_playlists || []) {
+      if (pl.id === playlistId) continue;
+      for (const t of pl.tracks) {
+        if (!xref.has(t.id)) xref.set(t.id, []);
+        const list = xref.get(t.id);
+        if (!list.includes(pl.name)) list.push(pl.name);
+      }
+    }
+
+    res.json({
+      name,
+      owner,
+      cachedAt,
+      tracks: tracks.map(t => ({
+        id: t.id,
+        name: t.name,
+        uri: t.uri,
+        artist: (t.artists || []).map(a => a.name).join(', '),
+        album: t.album?.name || '',
+        release_date: t.album?.release_date || '',
+        duration_ms: t.duration_ms,
+        explicit: t.explicit,
+        popularity: t.popularity,
+        added_at: t.added_at,
+        alsoIn: xref.get(t.id) || [],
+      })),
+    });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
 // Map cached track indexes to real playlist positions.
 // The cache skips items without a track id (local/unavailable), so positions can differ.
 async function getRealPositions(playlistId, accessToken, cachedCount) {
@@ -1105,7 +1687,7 @@ app.put('/api/playlist/:id/visibility', async (req, res) => {
       throw new Error(`Visibility change failed: ${visRes.status} - ${err}`);
     }
 
-    // Update locally — no need to refetch tracks for a visibility change
+    // Update locally â€” no need to refetch tracks for a visibility change
     const cache = loadCache();
     if (cache) {
       const pl = cache.user_playlists.find(p => p.id === req.params.id);
@@ -1294,7 +1876,7 @@ app.post('/api/duplicates', (req, res) => {
     for (const [key, entries] of fuzzyMap) {
       const uniqueIds = [...new Set(entries.map(e => e.id))];
       if (uniqueIds.length > 1) {
-        // Different track IDs with same normalized name — these are fuzzy matches
+        // Different track IDs with same normalized name â€” these are fuzzy matches
         // Skip if already caught as exact duplicates
         const playlists = [...new Set(entries.map(e => e.playlist))];
         fuzzyDuplicates.push({
@@ -1962,7 +2544,7 @@ app.post('/api/spotify-search', async (req, res) => {
       return res.json({ found: false, song, artist });
     }
 
-    // Pick best match — prefer explicit
+    // Pick best match â€” prefer explicit
     const pick = results.find(r => r.explicit) || results[0];
     res.json({
       found: true,
