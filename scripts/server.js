@@ -868,6 +868,86 @@ app.get('/api/playlist/:id/tracks', (req, res) => {
   res.json({ name: pl.name, id: pl.id, tracks });
 });
 
+// Map cached track indexes to real playlist positions.
+// The cache skips items without a track id (local/unavailable), so positions can differ.
+async function getRealPositions(playlistId, accessToken, cachedCount) {
+  const metaRes = await spotifyFetch(`https://api.spotify.com/v1/playlists/${playlistId}?fields=snapshot_id,tracks(total)`, accessToken);
+  if (!metaRes.ok) throw new Error(`Failed to read playlist: ${metaRes.status}`);
+  const meta = await metaRes.json();
+
+  // Fast path: nothing skipped, so cache index === real position
+  if (meta.tracks.total === cachedCount) {
+    return { snapshotId: meta.snapshot_id, positions: null };
+  }
+
+  const positions = [];
+  let pos = 0;
+  let url = `https://api.spotify.com/v1/playlists/${playlistId}/tracks?limit=100&fields=items(track(id)),next`;
+  while (url) {
+    const res = await spotifyFetch(url, accessToken);
+    if (!res.ok) throw new Error(`Failed to read tracks: ${res.status}`);
+    const data = await res.json();
+    for (const item of data.items) {
+      if (item.track && item.track.id) positions.push(pos);
+      pos++;
+    }
+    url = data.next;
+    if (url) await sleep(100);
+  }
+  return { snapshotId: meta.snapshot_id, positions };
+}
+
+// Move a single track to a new position (native Spotify reorder; keeps added_at)
+// Body: { from, to, uri } where from/to are 0-based indexes in the playlist's current order.
+app.post('/api/playlist/:id/move-track', async (req, res) => {
+  try {
+    const playlistId = req.params.id;
+    const { from, to, uri } = req.body;
+    if (!Number.isInteger(from) || !Number.isInteger(to) || from < 0 || to < 0) {
+      return res.status(400).json({ error: 'from and to must be non-negative integers.' });
+    }
+    if (from === to) return res.json({ success: true, message: 'No change.' });
+
+    const cache = loadCache();
+    const pl = cache?.user_playlists?.find(p => p.id === playlistId);
+    if (!pl) return res.status(404).json({ error: 'Playlist not found in cache.' });
+    if (from >= pl.tracks.length || to >= pl.tracks.length) {
+      return res.status(400).json({ error: 'Position out of range.' });
+    }
+    if (uri && pl.tracks[from].uri !== uri) {
+      return res.status(409).json({ error: 'Playlist changed since it was loaded. Refresh and try again.' });
+    }
+
+    const accessToken = await authenticate();
+    const { snapshotId, positions } = await getRealPositions(playlistId, accessToken, pl.tracks.length);
+    const realFrom = positions ? positions[from] : from;
+    const realTo = positions ? positions[to] : to;
+
+    const moveRes = await spotifyFetch(`https://api.spotify.com/v1/playlists/${playlistId}/tracks`, accessToken, {
+      method: 'PUT',
+      body: JSON.stringify({
+        range_start: realFrom,
+        insert_before: realTo > realFrom ? realTo + 1 : realTo,
+        range_length: 1,
+        snapshot_id: snapshotId,
+      }),
+    });
+    if (!moveRes.ok) {
+      const detail = await moveRes.text().catch(() => '');
+      throw new Error(`Move failed: ${moveRes.status} ${detail}`.trim());
+    }
+
+    // Mirror the move in the local cache
+    const [moved] = pl.tracks.splice(from, 1);
+    pl.tracks.splice(to, 0, moved);
+    fs.writeFileSync(CACHE_FILE, JSON.stringify(cache, null, 2));
+
+    res.json({ success: true, message: `Moved "${moved.name}" to position ${to + 1}.` });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
 // Remove tracks from a playlist
 app.post('/api/playlist/:id/remove-tracks', async (req, res) => {
   try {

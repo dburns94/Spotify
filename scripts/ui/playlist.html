@@ -134,10 +134,17 @@
       const targetOptions = ownedPlaylists.map(p => `<option value="${p.id}">${escHtml(p.name)}</option>`).join('');
       const savedTarget = sessionStorage.getItem('detailTargetPlaylist') || '';
 
+      // Drag-and-drop reordering only makes sense in true playlist order, unfiltered
+      const canDrag = isOwned && sortField === 'index' && sortDir === 'asc' && !filterText
+        && !(showGenres && selectedGenreFilters.size > 0);
+
       const rows = sorted.map((t, i) => {
         const checked = selectedTrackUris.has(t.uri) ? 'checked' : '';
+        const dragAttrs = canDrag
+          ? `draggable="true" data-idx="${i}" ondragstart="onRowDragStart(event)" ondragover="onRowDragOver(event)" ondragleave="clearDropMarks()" ondrop="onRowDrop(event)" ondragend="clearDropMarks()" style="cursor:grab"`
+          : '';
         return `
-        <tr>
+        <tr ${dragAttrs}>
           <td><input type="checkbox" ${checked} onchange="toggleTrack('${t.uri}', '${escAttr(t.name)}', '${escAttr(t.artist)}', this.checked)"></td>
           <td style="color:#888">${i + 1}</td>
           <td>${escHtml(t.name)}${t.explicit ? '<span class="explicit-badge">E</span>' : ''}<button class="queue-btn" onclick="queueTrack('${t.uri}', this)">+ Queue</button></td>
@@ -174,7 +181,7 @@
           <button class="btn-icon" title="Rename" onclick="renamePlaylist()">&#9998;</button>` : ''}
           <button class="btn-icon" title="Delete" onclick="deletePlaylist()">&#128465;</button>
         </div>
-        ${pageSubhead('Tracks in this playlist.')}
+        ${pageSubhead(canDrag ? 'Tracks in this playlist. Drag a row to reorder.' : 'Tracks in this playlist.')}
         <div class="detail-stats">
           <div class="detail-stat"><div class="value">${tracks.length}</div><div class="label">Tracks</div></div>
           <div class="detail-stat"><div class="value">${formatDuration(totalMs)}</div><div class="label">Duration</div></div>
@@ -427,6 +434,97 @@
         showToast('Done!');
         await loadTracks();
       } catch (err) { showToast(err.message, true); }
+    }
+
+    // Drag-and-drop reordering
+    let dragFromIdx = null;
+    let dropSlot = null; // insertion slot: 0..tracks.length (before row `slot`)
+
+    // Auto-scroll the page while dragging near the top or bottom edge
+    // (the browser's built-in drag auto-scroll is unreliable for table rows).
+    const SCROLL_EDGE = 120;
+    const SCROLL_MAX_SPEED = 25;
+    let dragPointerY = null;
+    let autoScrollTimer = null;
+
+    document.addEventListener('dragover', (e) => {
+      if (dragFromIdx === null) return;
+      e.preventDefault(); // keep the drag alive outside rows so scrolling can continue
+      dragPointerY = e.clientY;
+    });
+
+    function startAutoScroll() {
+      stopAutoScroll();
+      autoScrollTimer = setInterval(() => {
+        if (dragPointerY === null) return;
+        const h = window.innerHeight;
+        let dy = 0;
+        if (dragPointerY < SCROLL_EDGE) dy = -Math.ceil(SCROLL_MAX_SPEED * (SCROLL_EDGE - dragPointerY) / SCROLL_EDGE);
+        else if (dragPointerY > h - SCROLL_EDGE) dy = Math.ceil(SCROLL_MAX_SPEED * (dragPointerY - (h - SCROLL_EDGE)) / SCROLL_EDGE);
+        if (dy) window.scrollBy(0, dy);
+      }, 16);
+    }
+
+    function stopAutoScroll() {
+      if (autoScrollTimer) clearInterval(autoScrollTimer);
+      autoScrollTimer = null;
+      dragPointerY = null;
+    }
+
+    document.addEventListener('dragend', () => { dragFromIdx = null; stopAutoScroll(); });
+    document.addEventListener('drop', stopAutoScroll);
+
+    function onRowDragStart(e) {
+      startAutoScroll();
+      dragFromIdx = parseInt(e.currentTarget.dataset.idx, 10);
+      e.dataTransfer.effectAllowed = 'move';
+      e.dataTransfer.setData('text/plain', String(dragFromIdx));
+    }
+
+    function clearDropMarks() {
+      document.querySelectorAll('.data-table tbody tr').forEach(r => { r.style.boxShadow = ''; });
+    }
+
+    function onRowDragOver(e) {
+      if (dragFromIdx === null) return;
+      e.preventDefault();
+      e.dataTransfer.dropEffect = 'move';
+      const row = e.currentTarget;
+      const idx = parseInt(row.dataset.idx, 10);
+      const rect = row.getBoundingClientRect();
+      const after = e.clientY > rect.top + rect.height / 2;
+      dropSlot = after ? idx + 1 : idx;
+      clearDropMarks();
+      row.style.boxShadow = after ? 'inset 0 -2px 0 #1DB954' : 'inset 0 2px 0 #1DB954';
+    }
+
+    async function onRowDrop(e) {
+      e.preventDefault();
+      const from = dragFromIdx;
+      const slot = dropSlot;
+      dragFromIdx = null;
+      dropSlot = null;
+      clearDropMarks();
+      if (from === null || slot === null) return;
+      const to = slot > from ? slot - 1 : slot;
+      if (to === from) return;
+
+      const previous = tracks;
+      const moved = tracks[from];
+      const next = [...tracks];
+      next.splice(from, 1);
+      next.splice(to, 0, moved);
+      tracks = next.map((t, i) => ({ ...t, _index: i }));
+      render();
+
+      try {
+        await api(`/api/playlist/${playlistId}/move-track`, { method: 'POST', body: JSON.stringify({ from, to, uri: moved.uri }) });
+        showToast(`Moved "${moved.name}" to position ${to + 1}.`);
+      } catch (err) {
+        tracks = previous;
+        render();
+        showToast(err.message, true);
+      }
     }
 
     function renamePlaylist() {
