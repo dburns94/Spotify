@@ -27,6 +27,7 @@ const GENRE_CHARTS = {
   'country-songs': { slug: 'country-songs', label: 'Hot Country Songs', size: 50 },
   'pop-songs': { slug: 'pop-songs', label: 'Pop Airplay', size: 40 },
   'rock-songs': { slug: 'rock-songs', label: 'Hot Rock & Alternative Songs', size: 50 },
+  'r-b-hip-hop-songs': { slug: 'r-b-hip-hop-songs', label: 'Hot R&B/Hip-Hop Songs', size: 50 },
   'dance-electronic-songs': { slug: 'dance-electronic-songs', label: 'Hot Dance/Electronic Songs', size: 25 },
 };
 
