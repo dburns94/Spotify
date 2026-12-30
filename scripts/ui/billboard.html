@@ -144,10 +144,20 @@
       const chart = document.getElementById('billboardChart').value;
       let queryParams = `top=${top}&chart=${encodeURIComponent(chart)}`;
       if (mode === 'range') {
-        const fromYear = document.getElementById('billboardFromYear').value;
-        const fromMonth = document.getElementById('billboardFromMonth').value;
-        const toYear = document.getElementById('billboardToYear').value;
-        const toMonth = document.getElementById('billboardToMonth').value;
+        let fromYear = document.getElementById('billboardFromYear').value;
+        let fromMonth = document.getElementById('billboardFromMonth').value;
+        let toYear = document.getElementById('billboardToYear').value;
+        let toMonth = document.getElementById('billboardToMonth').value;
+        // Reversed range: swap the whole year+month pairs before month defaults
+        // (01 for From, 12 for To) are applied, so 2026 -> 2024 means 2024-01 to 2026-12.
+        if (fromYear && toYear && (fromYear > toYear || (fromYear === toYear && fromMonth && toMonth && fromMonth > toMonth))) {
+          [fromYear, toYear] = [toYear, fromYear];
+          [fromMonth, toMonth] = [toMonth, fromMonth];
+          document.getElementById('billboardFromYear').value = fromYear;
+          document.getElementById('billboardFromMonth').value = fromMonth;
+          document.getElementById('billboardToYear').value = toYear;
+          document.getElementById('billboardToMonth').value = toMonth;
+        }
         const from = fromYear ? `${fromYear}-${fromMonth || '01'}` : '';
         const to = toYear ? `${toYear}-${toMonth || '12'}` : '';
         if (from) queryParams += `&from=${from}`;
