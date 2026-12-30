@@ -2104,6 +2104,8 @@ app.get('/api/billboard', async (req, res) => {
         let toStr = req.query.to || '9999-12';
         if (/^\d{2}-\d{4}$/.test(fromStr)) fromStr = fromStr.split('-').reverse().join('-');
         if (/^\d{2}-\d{4}$/.test(toStr)) toStr = toStr.split('-').reverse().join('-');
+        // Accept a reversed range (from later than to) by swapping the two
+        if (fromStr > toStr) [fromStr, toStr] = [toStr, fromStr];
         fromDate = `${fromStr}-01`;
         const [ty, tm] = toStr.split('-').map(Number);
         toDate = new Date(Date.UTC(ty, tm, 0)).toISOString().substring(0, 10); // last day of month
@@ -2133,6 +2135,7 @@ app.get('/api/billboard', async (req, res) => {
       // If format is MM-YYYY, flip it
       if (/^\d{2}-\d{4}$/.test(fromStr)) fromStr = fromStr.split('-').reverse().join('-');
       if (/^\d{2}-\d{4}$/.test(toStr)) toStr = toStr.split('-').reverse().join('-');
+      if (fromStr > toStr) [fromStr, toStr] = [toStr, fromStr];
       chartDates = allDates.filter(d => d >= fromStr && d <= (toStr + '-99'));
     } else {
       chartDates = allDates.filter(d => d.startsWith(year + '-'));
