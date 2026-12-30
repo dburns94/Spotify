@@ -10,9 +10,16 @@
   <div id="headerContainer"></div>
 
   <div class="main">
-    <h2 style="color:#1DB954; margin-bottom:16px;">Billboard Hot 100 Scoring</h2>
+    <h2 style="color:#1DB954; margin-bottom:16px;">Billboard Chart Scoring</h2>
     <p class="page-subhead">Score songs by chart performance. Use a single year for a quick scan, or set a date range for multi-year analysis (e.g. an entire decade).</p>
     <div class="billboard-controls">
+      <select id="billboardChart" class="sort-select" style="padding:6px 10px;">
+        <option value="hot-100">Hot 100</option>
+        <option value="country-songs">Country</option>
+        <option value="pop-songs">Pop</option>
+        <option value="rock-songs">Rock</option>
+        <option value="dance-electronic-songs">Dance/Electronic</option>
+      </select>
       <select id="billboardMode" class="sort-select" onchange="toggleBillboardMode()" style="padding:6px 10px;">
         <option value="year">Single Year</option>
         <option value="range">Date Range</option>
@@ -84,6 +91,7 @@
 
       // Restore the query controls from the URL and re-run if present.
       const _p = getUrlParams();
+      if (_p.chart) document.getElementById('billboardChart').value = _p.chart;
       if (_p.mode) { document.getElementById('billboardMode').value = _p.mode; toggleBillboardMode(); }
       if (_p.top) document.getElementById('billboardTop').value = _p.top;
       if (_p.year) document.getElementById('billboardYear').value = _p.year;
@@ -91,12 +99,13 @@
       if (_p.fromMonth) document.getElementById('billboardFromMonth').value = _p.fromMonth;
       if (_p.toYear) document.getElementById('billboardToYear').value = _p.toYear;
       if (_p.toMonth) document.getElementById('billboardToMonth').value = _p.toMonth;
-      if (_p.mode || _p.year || _p.fromYear || _p.toYear) runBillboard();
+      if (_p.chart || _p.mode || _p.year || _p.fromYear || _p.toYear) runBillboard();
     }
 
     function syncBillboardUrl() {
       const mode = document.getElementById('billboardMode').value;
-      const obj = { mode: mode !== 'year' ? mode : '', top: (document.getElementById('billboardTop').value || '50') !== '50' ? document.getElementById('billboardTop').value : '' };
+      const chart = document.getElementById('billboardChart').value;
+      const obj = { chart: chart !== 'hot-100' ? chart : '', mode: mode !== 'year' ? mode : '', top: (document.getElementById('billboardTop').value || '50') !== '50' ? document.getElementById('billboardTop').value : '' };
       if (mode === 'range') {
         obj.fromYear = document.getElementById('billboardFromYear').value;
         obj.fromMonth = document.getElementById('billboardFromMonth').value;
@@ -131,7 +140,8 @@
       const resultsDiv = document.getElementById('billboardResults');
       const btn = document.getElementById('billboardRunBtn');
 
-      let queryParams = `top=${top}`;
+      const chart = document.getElementById('billboardChart').value;
+      let queryParams = `top=${top}&chart=${encodeURIComponent(chart)}`;
       if (mode === 'range') {
         const fromYear = document.getElementById('billboardFromYear').value;
         const fromMonth = document.getElementById('billboardFromMonth').value;
@@ -149,7 +159,7 @@
 
       syncBillboardUrl();
       btn.disabled = true; btn.textContent = 'Scoring...';
-      resultsDiv.innerHTML = '<div class="loading"><span class="spinner"></span> Fetching and scoring charts...</div>';
+      resultsDiv.innerHTML = '<div class="loading"><span class="spinner"></span> Fetching and scoring charts... (genre charts not yet cached can take a minute or two per year)</div>';
       selectedBillboard.clear();
       updateBillboardCount();
 

@@ -122,6 +122,7 @@ Search your library and the Spotify catalog.
 Score Billboard Hot 100 chart songs and find ones missing from your library.
 
 **Features:**
+- Chart picker: Hot 100, Country, Pop, Rock, or Dance/Electronic (genre charts are scraped from billboard.com and cached in `data/billboard-genres/`; the first run for a year takes 1-2 minutes). CLI: `npm run billboard -- --chart country-songs`
 - Single year mode (defaults to current year)
 - Date range mode (year/month dropdowns for multi-year analysis)
 - Shows songs scored by chart performance (higher score = more weeks at higher positions)

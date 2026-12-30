@@ -14,6 +14,7 @@ const path = require('path');
 const crypto = require('crypto');
 const { execSync, spawn } = require('child_process');
 const { authenticate, PROFILE } = require('./auth');
+const { GENRE_CHARTS, getChartRange } = require('./billboard-genres');
 
 const app = express();
 const PORT = 3000;
@@ -2085,6 +2086,36 @@ app.get('/api/billboard', async (req, res) => {
     const year = req.query.year || new Date().getFullYear().toString();
     const top = parseInt(req.query.top) || 50;
 
+    // 'hot-100' (default) or one of the genre charts (country-songs, pop-songs, ...)
+    const chartSlug = req.query.chart || 'hot-100';
+    const genreChart = chartSlug === 'hot-100' ? null : GENRE_CHARTS[chartSlug];
+    if (chartSlug !== 'hot-100' && !genreChart) {
+      return res.status(400).json({ error: `Unknown chart "${chartSlug}".` });
+    }
+
+    const charts = [];
+    let chartDates;
+
+    if (genreChart) {
+      // Genre charts: scraped from billboard.com and cached in data/billboard-genres/
+      let fromDate, toDate;
+      if (req.query.from || req.query.to) {
+        let fromStr = req.query.from || '1958-08';
+        let toStr = req.query.to || '9999-12';
+        if (/^\d{2}-\d{4}$/.test(fromStr)) fromStr = fromStr.split('-').reverse().join('-');
+        if (/^\d{2}-\d{4}$/.test(toStr)) toStr = toStr.split('-').reverse().join('-');
+        fromDate = `${fromStr}-01`;
+        const [ty, tm] = toStr.split('-').map(Number);
+        toDate = new Date(Date.UTC(ty, tm, 0)).toISOString().substring(0, 10); // last day of month
+      } else {
+        fromDate = `${year}-01-01`;
+        toDate = `${year}-12-31`;
+      }
+      charts.push(...await getChartRange(chartSlug, fromDate, toDate));
+      if (charts.length === 0) throw new Error(`No ${genreChart.label} charts found for that period`);
+      chartDates = charts.map(c => c.date);
+    } else {
+
     const VALID_DATES_URL = 'https://raw.githubusercontent.com/mhollingshead/billboard-hot-100/main/valid_dates.json';
     const CHART_BASE_URL = 'https://raw.githubusercontent.com/mhollingshead/billboard-hot-100/main/date';
     const BILLBOARD_CACHE_DIR = path.resolve(__dirname, '..', 'data', 'billboard');
@@ -2095,7 +2126,6 @@ app.get('/api/billboard', async (req, res) => {
     if (!datesRes.ok) throw new Error('Failed to fetch chart dates');
     const allDates = await datesRes.json();
 
-    let chartDates;
     if (req.query.from || req.query.to) {
       // Normalize: accept YYYY-MM or MM-YYYY formats
       let fromStr = req.query.from || '1958-08';
@@ -2111,7 +2141,6 @@ app.get('/api/billboard', async (req, res) => {
     if (chartDates.length === 0) throw new Error(`No chart dates found for ${year}`);
 
     // Fetch charts (with cache)
-    const charts = [];
     for (const date of chartDates) {
       const dateYear = date.substring(0, 4);
       const yearDir = path.join(BILLBOARD_CACHE_DIR, dateYear);
@@ -2137,17 +2166,19 @@ app.get('/api/billboard', async (req, res) => {
         }
       }
     }
+    } // end Hot 100 branch
 
-    // Score
+    // Score (rank 1 = full chart size in points; Hot 100 = 100, so 101 - rank)
     const scores = new Map();
     for (const chart of charts) {
+      const maxPoints = genreChart ? chart.data.length : 100;
       for (const entry of chart.data) {
         const key = `${entry.song}::${entry.artist}`;
         if (!scores.has(key)) {
           scores.set(key, { song: entry.song, artist: entry.artist, totalScore: 0, appearances: 0 });
         }
         const s = scores.get(key);
-        s.totalScore += (101 - entry.this_week);
+        s.totalScore += (maxPoints + 1 - entry.this_week);
         s.appearances++;
       }
     }
@@ -2195,6 +2226,8 @@ app.get('/api/billboard', async (req, res) => {
 
     res.json({
       year,
+      chart: chartSlug,
+      chartLabel: genreChart ? genreChart.label : 'Hot 100',
       chartsAnalyzed: charts.length,
       dateRange: `${chartDates[0]} to ${chartDates[chartDates.length - 1]}`,
       totalScored: ranked.length,
